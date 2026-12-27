@@ -10,10 +10,15 @@ metinlerini düzenlemek için Rust + egui (`eframe`) ile yazılmış masaüstü 
   - **Kullanıcı metni**, **asistan metni**, **asistanın akıl yürütme (`reasoning` / thinking) metni** ve **sıkıştırma özeti (`compaction`)** düzenlenebilir.
   - **Araç (`tool`)**, **sistem/sentetik** ve **durum (`idle`)** kayıtları salt okunurdur; katlanır bölümlerde gösterilir.
 - Bir metni sağdaki düzenleme paneline alıp değiştirir; `Kaydet` ile veritabanına yazar.
-- Kaydetme arka planda çalışır; veritabanı meşgulse pencere donmadan `busy_timeout` (5 sn) beklenir.
-- İlk kayıttan önce veritabanının aynı klasörde zaman damgalı yedeğini alır:
-  `opencode.db.bak-YYYYMMDD-HHMMSS`. Aynı saniyede ad varsa `-1`, `-2` eki kullanılır; başarısız yedekleme
-  yarım dosya bırakmaz.
+- Kaydetme arka planda ve tek satırlık SQLite `UPDATE` ile çalışır; tam veritabanı kopyası çıkarmaz.
+  Veritabanı meşgulse pencere donmadan `busy_timeout` (5 sn) beklenir.
+- Her metin düzenlemesinde yazmadan önce yalnızca değişen kaydın eski değeri aynı klasördeki
+  `opencode.db.undo.jsonl` dosyasına tek satır olarak eklenir (hızlı geri alma kaydı). Tam veritabanı
+  yedeği yalnızca içe aktarma öncesi alınır: `opencode.db.bak-YYYYMMDD-HHMMSS` (aynı saniyede ad varsa
+  `-1`, `-2` eki; başarısız yedekleme yarım dosya bırakmaz).
+- Mesaj listesi yüklenirken büyük `native`/araç JSON'ları ayrıştırılmaz; gerekli alanlar SQLite
+  `json_extract` ile okunur. Kaydetme sonrası tüm oturum yeniden okunmaz, yalnızca bellekteki ilgili
+  metin güncellenir.
 - Kaydetme başarısız olursa (veritabanı kilitli, kayıt silinmiş, salt okunur hedef, bozuk JSON vb.)
   düzenleme tamponu kaybolmaz; hata Türkçe durum çubuğunda gösterilir.
 - Kaydedilmemiş değişiklik varken oturum değiştirme, başka metne geçme veya `Yenile` engellenir; önce
@@ -23,7 +28,7 @@ metinlerini düzenlemek için Rust + egui (`eframe`) ile yazılmış masaüstü 
   değiştirilebilir.
 - **İçe Aktar...** bir JSON dosyasını yeni bir oturum olarak veritabanına ekler: yeni `ses_...` ve
   `msg_...` kimlikleri üretir, mesaj/parça sırasını ve türlerini korur, proje yoksa oluşturur ve
-  mevcut oturumlara dokunmaz. İçe aktarma öncesi de otomatik yedek alınır. Sıkıştırma özetleri dışa
+  mevcut oturumlara dokunmaz. İçe aktarma öncesi tam veritabanı yedeği alınır. Sıkıştırma özetleri dışa
   aktarılan dosyada `summary` alanıyla bulunur; dosyada düzenlenip içe aktarılabilir. OpenCode API'sinin
   `{"data": {...}}` zarfı da kabul edilir.
 
@@ -98,10 +103,10 @@ yazılan yeni metin OpenCode sunucusunun `GET /api/session/{id}/message` yanıt�
 cargo test
 ```
 
-47 birim testi; geçici veritabanında oturum listeleme/arama (Türkçe İ/I dahil), mesaj okuma ve mesaj arama,
+48 birim testi; geçici veritabanında oturum listeleme/arama (Türkçe İ/I dahil), mesaj okuma ve mesaj arama,
 kullanıcı, asistan `text`/`reasoning` ve sıkıştırma özeti güncelleme, JSON'un diğer alanlarının korunması,
-salt okunur hedeflerin reddi, bozuk JSON/sütun satırlarının atlanması, Türkçe hata eşlemesi,
-kilitli veritabanında bekleme/başarısızlık davranışı, arka plan kaydetme, yedekleme (çakışmasız ad),
+hafif geri alma kaydı, salt okunur hedeflerin reddi, bozuk JSON/sütun satırlarının atlanması, Türkçe hata eşlemesi,
+kilitli veritabanında bekleme/başarısızlık davranışı, arka plan kaydetme, tam yedekleme (çakışmasız ad),
 kaydedilmemiş değişiklik koruması, dışa/içe aktarma (yeni kimlikler, proje oluşturma/yeniden kullanma,
 düzenlenmiş metinler ve sıkıştırma özetinin aktarılması, geçersiz dosya reddi) ve uygulama durum makinesini kapsar.
 

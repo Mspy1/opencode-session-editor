@@ -33,8 +33,13 @@ pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionSummary>>
 
 pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<MessageItem>> {
     let mut stmt = conn.prepare(
-        "SELECT id, type, seq, time_created, data FROM session_message \
-         WHERE session_id = ?1 ORDER BY seq ASC, time_created ASC, id ASC",
+        "SELECT id, type, seq, time_created, \
+         CASE WHEN json_valid(data) = 1 THEN CAST(json_extract(data, '$.time.created') AS INTEGER) END, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.text') AS TEXT), '') END, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.summary') AS TEXT), '') END, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.outcome') AS TEXT), '') END, \
+         json_valid(data) \
+         FROM session_message WHERE session_id = ?1 ORDER BY seq ASC, time_created ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![session_id], |row| {
         Ok((
@@ -42,64 +47,51 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, i64>(3)?,
-            row.get::<_, String>(4)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<i64>>(8)?,
         ))
     })?;
 
     let mut messages = Vec::new();
     for row in rows {
-        let Ok((id, mtype, seq, time_created, raw)) = row else {
+        let Ok((id, mtype, seq, time_created, created, text, summary, outcome, valid)) = row else {
             continue;
         };
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        if valid != Some(1) {
             continue;
-        };
-        let created_ms = data
-            .pointer("/time/created")
-            .and_then(Value::as_i64)
-            .unwrap_or(time_created);
+        }
+        let created_ms = created.unwrap_or(time_created);
+        let text = text.unwrap_or_default();
+        let summary = summary.unwrap_or_default();
+        let outcome = outcome.unwrap_or_else(|| "bilinmiyor".to_string());
 
         let parts = match mtype.as_str() {
             "user" => vec![PartItem {
                 ordinal: -1,
                 kind: "text".into(),
                 editable: true,
-                text: data
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
+                text,
             }],
             "system" | "synthetic" => vec![PartItem {
                 ordinal: -1,
                 kind: "text".into(),
                 editable: false,
-                text: data
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
+                text,
             }],
             "compaction" => vec![PartItem {
                 ordinal: -1,
                 kind: "summary".into(),
                 editable: true,
-                text: data
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into(),
+                text: summary,
             }],
             "idle" => vec![PartItem {
                 ordinal: -1,
                 kind: "idle".into(),
                 editable: false,
-                text: format!(
-                    "durum: {}",
-                    data.get("outcome")
-                        .and_then(Value::as_str)
-                        .unwrap_or("bilinmiyor")
-                ),
+                text: format!("durum: {outcome}"),
             }],
             "assistant" => load_parts(conn, &id)?,
             _ => continue,
@@ -120,51 +112,49 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
 
 fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartItem>> {
     let mut stmt = conn.prepare(
-        "SELECT ordinal, type, data FROM session_part \
-         WHERE message_id = ?1 ORDER BY ordinal ASC",
+        "SELECT ordinal, type, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.text') AS TEXT), '') END, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.name') AS TEXT), '') END, \
+         CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.state.status') AS TEXT), '') END, \
+         json_valid(data) \
+         FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC",
     )?;
     let rows = stmt.query_map(params![message_id], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
         ))
     })?;
 
     let mut parts = Vec::new();
     for row in rows {
-        let Ok((ordinal, ptype, raw)) = row else {
+        let Ok((ordinal, ptype, text, name, status, valid)) = row else {
             continue;
         };
-        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        if valid != Some(1) {
             continue;
-        };
+        }
+        let text = text.unwrap_or_default();
         let (kind, editable, text) = match ptype.as_str() {
-            "text" => (
-                "text".to_string(),
-                true,
-                data.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            "reasoning" => (
-                "reasoning".to_string(),
-                true,
-                data.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            "tool" => ("tool".to_string(), false, tool_summary(&data)),
-            other => (
-                other.to_string(),
-                false,
-                data.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            ),
+            "text" => ("text".to_string(), true, text),
+            "reasoning" => ("reasoning".to_string(), true, text),
+            "tool" => {
+                let name = name
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "araç".to_string());
+                let status = status.unwrap_or_default();
+                let text = if status.trim().is_empty() {
+                    format!("araç: {name}")
+                } else {
+                    format!("araç: {name} ({status})")
+                };
+                ("tool".to_string(), false, text)
+            }
+            other => (other.to_string(), false, text),
         };
         parts.push(PartItem {
             ordinal,
@@ -174,14 +164,6 @@ fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartI
         });
     }
     Ok(parts)
-}
-
-fn tool_summary(data: &Value) -> String {
-    let name = data.get("name").and_then(Value::as_str).unwrap_or("araç");
-    match data.pointer("/state/status").and_then(Value::as_str) {
-        Some(status) => format!("araç: {name} ({status})"),
-        None => format!("araç: {name}"),
-    }
 }
 
 pub(crate) fn fold_turkish(text: &str) -> String {
@@ -217,11 +199,35 @@ pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&
 }
 
 pub fn backup_database(conn: &Connection, backup_path: &Path) -> rusqlite::Result<()> {
+    use rusqlite::backup::StepResult;
     let existed = backup_path.exists();
     let result = (|| {
         let mut dest = Connection::open(backup_path)?;
+        dest.busy_timeout(Duration::from_millis(1000))?;
+        dest.execute_batch("PRAGMA synchronous = OFF;")?;
         let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
-        backup.run_to_completion(100, Duration::from_millis(50), None)
+        let deadline = std::time::Instant::now() + Duration::from_millis(5000);
+        loop {
+            match backup.step(-1)? {
+                StepResult::Done => break,
+                StepResult::Busy | StepResult::Locked | StepResult::More => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                            None,
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(())
     })();
     if result.is_err() && !existed {
         let _ = std::fs::remove_file(backup_path);
@@ -284,6 +290,9 @@ pub fn friendly_error(err: &rusqlite::Error) -> String {
                     "Veritabanına erişim izni yok.".to_string()
                 }
                 rusqlite::ErrorCode::DiskFull => "Disk dolu; kayıt yapılamadı.".to_string(),
+                rusqlite::ErrorCode::SystemIoFailure => {
+                    "Dosya yazılamadı (geri alma kaydı veya disk hatası).".to_string()
+                }
                 _ => "Beklenmeyen veritabanı hatası.".to_string(),
             }
         }
@@ -291,11 +300,42 @@ pub fn friendly_error(err: &rusqlite::Error) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn update_text(
     conn: &Connection,
     target: &TextTarget,
     new_text: &str,
     now_ms: i64,
+) -> rusqlite::Result<()> {
+    update_text_impl(conn, target, new_text, now_ms, None)
+}
+
+pub fn update_text_with_undo(
+    conn: &Connection,
+    db_path: &Path,
+    target: &TextTarget,
+    new_text: &str,
+    now_ms: i64,
+) -> rusqlite::Result<std::path::PathBuf> {
+    let log_path = undo_log_path(db_path);
+    update_text_impl(conn, target, new_text, now_ms, Some(&log_path))?;
+    Ok(log_path)
+}
+
+pub fn undo_log_path(db_path: &Path) -> std::path::PathBuf {
+    let file_name = db_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("opencode.db");
+    db_path.with_file_name(format!("{file_name}.undo.jsonl"))
+}
+
+fn update_text_impl(
+    conn: &Connection,
+    target: &TextTarget,
+    new_text: &str,
+    now_ms: i64,
+    undo_log: Option<&Path>,
 ) -> rusqlite::Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     match target {
@@ -308,7 +348,19 @@ pub fn update_text(
             if mtype != "user" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let serialized = with_replaced_text(&raw, new_text)?;
+            let (serialized, old_value) = replace_field_getting_old(&raw, "text", new_text)?;
+            if let Some(log_path) = undo_log {
+                append_undo_entry(
+                    log_path,
+                    now_ms,
+                    "session_message",
+                    message_id,
+                    None,
+                    &mtype,
+                    "text",
+                    &old_value,
+                )?;
+            }
             let changed = tx.execute(
                 "UPDATE session_message SET data = ?1, time_updated = ?2 \
                  WHERE id = ?3 AND type = 'user'",
@@ -330,7 +382,19 @@ pub fn update_text(
             if ptype != "text" && ptype != "reasoning" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let serialized = with_replaced_text(&raw, new_text)?;
+            let (serialized, old_value) = replace_field_getting_old(&raw, "text", new_text)?;
+            if let Some(log_path) = undo_log {
+                append_undo_entry(
+                    log_path,
+                    now_ms,
+                    "session_part",
+                    message_id,
+                    Some(*ordinal),
+                    &ptype,
+                    "text",
+                    &old_value,
+                )?;
+            }
             let changed = tx.execute(
                 "UPDATE session_part SET data = ?1, time_updated = ?2 \
                  WHERE message_id = ?3 AND ordinal = ?4 AND type IN ('text', 'reasoning')",
@@ -349,7 +413,19 @@ pub fn update_text(
             if mtype != "compaction" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let serialized = with_replaced_field(&raw, "summary", new_text)?;
+            let (serialized, old_value) = replace_field_getting_old(&raw, "summary", new_text)?;
+            if let Some(log_path) = undo_log {
+                append_undo_entry(
+                    log_path,
+                    now_ms,
+                    "session_message",
+                    message_id,
+                    None,
+                    &mtype,
+                    "summary",
+                    &old_value,
+                )?;
+            }
             let changed = tx.execute(
                 "UPDATE session_message SET data = ?1, time_updated = ?2 \
                  WHERE id = ?3 AND type = 'compaction'",
@@ -370,15 +446,59 @@ fn corrupt_json_error() -> rusqlite::Error {
     )
 }
 
-fn with_replaced_text(raw: &str, new_text: &str) -> rusqlite::Result<String> {
-    with_replaced_field(raw, "text", new_text)
-}
-
-fn with_replaced_field(raw: &str, field: &str, new_value: &str) -> rusqlite::Result<String> {
+fn replace_field_getting_old(
+    raw: &str,
+    field: &str,
+    new_value: &str,
+) -> rusqlite::Result<(String, String)> {
     let mut data: Value = serde_json::from_str(raw).map_err(|_| corrupt_json_error())?;
     let obj = data.as_object_mut().ok_or_else(corrupt_json_error)?;
+    let old_value = obj
+        .get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     obj.insert(field.to_string(), Value::String(new_value.to_string()));
-    serde_json::to_string(&data).map_err(|_| corrupt_json_error())
+    let serialized = serde_json::to_string(&data).map_err(|_| corrupt_json_error())?;
+    Ok((serialized, old_value))
+}
+
+fn append_undo_entry(
+    log_path: &Path,
+    now_ms: i64,
+    table: &str,
+    id: &str,
+    ordinal: Option<i64>,
+    record_type: &str,
+    field: &str,
+    old_value: &str,
+) -> rusqlite::Result<()> {
+    use std::io::Write;
+    let entry = serde_json::json!({
+        "time_ms": now_ms,
+        "table": table,
+        "id": id,
+        "ordinal": ordinal,
+        "type": record_type,
+        "field": field,
+        "old_value": old_value,
+    });
+    let line = serde_json::to_string(&entry).map_err(|_| corrupt_json_error())?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(undo_io_error)?;
+    writeln!(file, "{line}").map_err(undo_io_error)?;
+    file.flush().map_err(undo_io_error)?;
+    Ok(())
+}
+
+fn undo_io_error(error: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+        Some(error.to_string()),
+    )
 }
 
 pub fn backup_path_for(db_path: &Path, now: chrono::DateTime<chrono::Local>) -> std::path::PathBuf {
@@ -1189,6 +1309,86 @@ mod tests {
             third.file_name().unwrap(),
             "opencode.db.bak-20261227-150405-2"
         );
+    }
+
+    #[test]
+    fn update_text_with_undo_appends_original_values_for_all_targets() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "u1",
+            "s1",
+            "user",
+            1,
+            r#"{"text":"eski kullanıcı"}"#,
+        );
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            2,
+            r#"{"time":{"created":5}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            0,
+            "reasoning",
+            r#"{"type":"reasoning","text":"eski düşünce","native":{"big":"x"}}"#,
+        );
+        add_message(
+            &f.conn,
+            "c1",
+            "s1",
+            "compaction",
+            3,
+            r#"{"summary":"eski özet","status":"completed"}"#,
+        );
+        let user = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        let reasoning = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+        let summary = TextTarget::CompactionSummary {
+            message_id: "c1".into(),
+        };
+
+        let log_path =
+            update_text_with_undo(&f.conn, &f.path, &user, "yeni kullanıcı", 10).unwrap();
+        update_text_with_undo(&f.conn, &f.path, &reasoning, "yeni düşünce", 20).unwrap();
+        update_text_with_undo(&f.conn, &f.path, &summary, "yeni özet", 30).unwrap();
+
+        assert_eq!(log_path, f.path.with_file_name("opencode.db.undo.jsonl"));
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["table"], "session_message");
+        assert_eq!(lines[0]["id"], "u1");
+        assert_eq!(lines[0]["field"], "text");
+        assert_eq!(lines[0]["old_value"], "eski kullanıcı");
+        assert_eq!(lines[0]["time_ms"], 10);
+        assert_eq!(lines[1]["table"], "session_part");
+        assert_eq!(lines[1]["id"], "a1");
+        assert_eq!(lines[1]["ordinal"], 0);
+        assert_eq!(lines[1]["type"], "reasoning");
+        assert_eq!(lines[1]["field"], "text");
+        assert_eq!(lines[1]["old_value"], "eski düşünce");
+        assert_eq!(lines[2]["table"], "session_message");
+        assert_eq!(lines[2]["id"], "c1");
+        assert_eq!(lines[2]["type"], "compaction");
+        assert_eq!(lines[2]["field"], "summary");
+        assert_eq!(lines[2]["old_value"], "eski özet");
+        assert_eq!(message_data(&f.conn, "u1")["text"], "yeni kullanıcı");
+        assert_eq!(part_data(&f.conn, "a1", 0)["text"], "yeni düşünce");
+        assert_eq!(message_data(&f.conn, "c1")["summary"], "yeni özet");
     }
 
     #[test]

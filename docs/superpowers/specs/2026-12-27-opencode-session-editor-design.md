@@ -16,14 +16,18 @@ Düzenlenen metinler OpenCode arayüzünde görünmelidir.
 - Kullanıcı mesajı, asistan `text` ve asistan `reasoning` (thinking) parçaları ile sıkıştırma
   özetini (`compaction.summary`) düzenleme; `tool`, `system`, `synthetic`, `idle` salt okunur.
 - Kaydetmede:
-  - İlk yazma öncesi tutarlı bir SQLite yedeği (`opencode.db.bak-<zaman>`).
+  - Yazma öncesi yalnızca değişen kaydın eski değerini içeren tek satırlık geri alma kaydı
+    (`opencode.db.undo.jsonl`); tam SQLite yedeği (`opencode.db.bak-<zaman>`) yalnızca içe aktarma öncesi.
   - `busy_timeout` + tek `UPDATE` transaction'ı; `time_updated` güncelleme.
+  - Kaydetme sonrası tüm oturum yeniden okunmaz; bellek içindeki ilgili metin güncellenir.
+  - Mesaj okuma SQLite `json_extract` ile yalnızca gerekli alanları çeker (büyük `native`/araç JSON'u atlanır).
   - JSON'un diğer alanlarını koruma (`serde_json::Value`).
   - Kayıt sonrası oturumu yeniden yükleme ve durum mesajı gösterme.
 - Değişikliklerin OpenCode'da görünmesi: OpenCode açık oturumu yeniden açıldığında
   veritabanından yeniden okuyup göstermelidir; bu davranış ayrıca doğrulanacaktır.
 - Kaydedilmemiş değişiklik varken oturum değiştirme, başka metne geçme ve yenileme engellenir.
-- Kaydetme arka planda çalışır; ilk kayıtta çakışmasız (`-1`, `-2` ekli) zaman damgalı yedek alınır.
+- Kaydetme arka planda çalışır; her kayıtta hafif geri alma kaydı alınır, tam veritabanı yedeği yalnızca
+  içe aktarma öncesi çakışmasız (`-1`, `-2` ekli) zaman damgalı dosya olarak alınır.
 - Taşınabilir sürüm: tek `.exe`, CRT statik; `OPENCODE_DB` yoksa `.exe` yanındaki `opencode.db`,
   o da yoksa kullanıcı profilindeki varsayılan veritabanı kullanılır.
 - Dışa/içe aktarma yalnızca oturum bazındadır (tüm veritabanı değil): seçili tek oturum OpenCode aktarım

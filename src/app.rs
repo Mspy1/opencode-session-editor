@@ -1,6 +1,6 @@
 use crate::db::{
     backup_database, fold_turkish, friendly_error, list_sessions, load_messages,
-    unique_backup_path, update_text,
+    unique_backup_path, update_text_with_undo,
 };
 use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
 use crate::transfer::{export_session_json, import_session_json};
@@ -21,7 +21,8 @@ pub struct EditState {
 
 struct SaveOutcome {
     label: String,
-    backup_path: Option<PathBuf>,
+    target: TextTarget,
+    new_text: String,
     result: Result<(), String>,
 }
 
@@ -416,19 +417,18 @@ impl EditorApp {
         let Some(edit) = self.editing.clone() else {
             return false;
         };
-        if !self.ensure_backup() {
-            return false;
-        }
         let update_result = match self.conn.as_ref() {
-            Some(conn) => update_text(conn, &edit.target, &edit.buffer, now_ms),
+            Some(conn) => {
+                update_text_with_undo(conn, &self.db_path, &edit.target, &edit.buffer, now_ms)
+            }
             None => {
                 self.set_error("Veritabanı bağlantısı yok.");
                 return false;
             }
         };
         match update_result {
-            Ok(()) => {
-                self.finish_saved(&edit.label);
+            Ok(_) => {
+                self.finish_saved(&edit.label, &edit.target, &edit.buffer);
                 true
             }
             Err(e) => {
@@ -438,24 +438,41 @@ impl EditorApp {
         }
     }
 
-    fn finish_saved(&mut self, label: &str) {
+    fn finish_saved(&mut self, label: &str, target: &TextTarget, new_text: &str) {
         self.editing = None;
-        let sessions_result = self.try_reload_sessions();
-        let messages_result = self.try_reload_messages();
-        match (sessions_result, messages_result) {
-            (Ok(()), Ok(())) => self.set_status(format!("Kaydedildi: {label}")),
-            (s, m) => {
-                let mut details = Vec::new();
-                if let Err(e) = s {
-                    details.push(e);
+        self.apply_saved_edit_to_memory(target, new_text);
+        self.set_status(format!("Kaydedildi: {label}"));
+    }
+
+    fn apply_saved_edit_to_memory(&mut self, target: &TextTarget, new_text: &str) {
+        match target {
+            TextTarget::UserMessage { message_id } => {
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
+                    if let Some(part) = msg.parts.iter_mut().find(|part| part.editable) {
+                        part.text = new_text.to_string();
+                    }
                 }
-                if let Err(e) = m {
-                    details.push(e);
+            }
+            TextTarget::AssistantPart {
+                message_id,
+                ordinal,
+            } => {
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
+                    if let Some(part) = msg
+                        .parts
+                        .iter_mut()
+                        .find(|part| part.ordinal == *ordinal && part.editable)
+                    {
+                        part.text = new_text.to_string();
+                    }
                 }
-                self.set_error(format!(
-                    "Kaydedildi: {label} ancak liste yenilenemedi: {}",
-                    details.join(" ")
-                ));
+            }
+            TextTarget::CompactionSummary { message_id } => {
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
+                    if let Some(part) = msg.parts.iter_mut().find(|part| part.kind == "summary") {
+                        part.text = new_text.to_string();
+                    }
+                }
             }
         }
     }
@@ -468,32 +485,19 @@ impl EditorApp {
         let Some(edit) = self.editing.clone() else {
             return;
         };
-        let needs_backup = !self.backup_done;
         let db_path = self.db_path.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = (|| -> Result<Option<PathBuf>, String> {
+            let result = (|| -> Result<(), String> {
                 let conn = crate::db::open_db(&db_path).map_err(|e| friendly_error(&e))?;
-                let backup_path = if needs_backup {
-                    let path = unique_backup_path(&db_path, chrono::Local::now());
-                    backup_database(&conn, &path).map_err(|e| {
-                        format!("Yedek alınamadı, kayıt yapılmadı: {}", friendly_error(&e))
-                    })?;
-                    Some(path)
-                } else {
-                    None
-                };
-                update_text(&conn, &edit.target, &edit.buffer, now_ms)
+                update_text_with_undo(&conn, &db_path, &edit.target, &edit.buffer, now_ms)
                     .map_err(|e| format!("Kaydedilemedi: {}", friendly_error(&e)))?;
-                Ok(backup_path)
+                Ok(())
             })();
-            let (backup_path, result) = match result {
-                Ok(path) => (path, Ok(())),
-                Err(message) => (None, Err(message)),
-            };
             let _ = sender.send(SaveOutcome {
-                label: edit.label,
-                backup_path,
+                label: edit.label.clone(),
+                target: edit.target.clone(),
+                new_text: edit.buffer.clone(),
                 result,
             });
         });
@@ -506,7 +510,7 @@ impl EditorApp {
             Some(receiver) => match receiver.try_recv() {
                 Ok(outcome) => outcome,
                 Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(50));
+                    ctx.request_repaint_after(Duration::from_millis(16));
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -520,10 +524,7 @@ impl EditorApp {
         self.pending_save = None;
         match outcome.result {
             Ok(()) => {
-                if outcome.backup_path.is_some() {
-                    self.backup_done = true;
-                }
-                self.finish_saved(&outcome.label);
+                self.finish_saved(&outcome.label, &outcome.target, &outcome.new_text);
             }
             Err(message) => self.set_error(message),
         }
@@ -676,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn save_edit_success_reloads_messages_and_writes_backup() {
+    fn save_edit_success_updates_messages_and_writes_undo_log() {
         let f = fixture();
         let path = f.path.clone();
         let mut app = EditorApp::new(f.conn, path.clone());
@@ -694,19 +695,13 @@ mod tests {
 
         assert!(saved);
         assert!(app.editing.is_none());
-        assert!(app.backup_done);
         assert!(!app.status_is_error, "status: {}", app.status);
         assert!(app.status.contains("Kaydedildi"), "status: {}", app.status);
         assert_eq!(app.messages[0].parts[0].text, "yeni metin");
-        let has_backup = std::fs::read_dir(f.dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("opencode.db.bak-")
-            });
-        assert!(has_backup, "yedek dosyası oluşmadı");
+        let undo_path = f.dir.path().join("opencode.db.undo.jsonl");
+        let undo = std::fs::read_to_string(&undo_path).unwrap();
+        assert!(undo.contains("\"old_value\":\"eski\""), "undo: {undo}");
+        assert!(undo.contains("\"id\":\"u1\""), "undo: {undo}");
         let conn = Connection::open(&path).unwrap();
         let messages = load_messages(&conn, "s1").unwrap();
         assert_eq!(messages[0].parts[0].text, "yeni metin");
@@ -880,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn async_save_updates_messages_and_backup() {
+    fn async_save_updates_messages_and_writes_undo_log() {
         let f = fixture();
         let path = f.path.clone();
         let mut app = EditorApp::new(f.conn, path.clone());
@@ -904,9 +899,11 @@ mod tests {
         }
         assert!(app.pending_save.is_none(), "async save tamamlanmadı");
         assert!(app.editing.is_none());
-        assert!(app.backup_done);
         assert!(!app.status_is_error, "status: {}", app.status);
         assert_eq!(app.messages[0].parts[0].text, "asenkron yeni");
+        let undo_path = f.dir.path().join("opencode.db.undo.jsonl");
+        let undo = std::fs::read_to_string(&undo_path).unwrap();
+        assert!(undo.contains("\"old_value\":\"eski\""), "undo: {undo}");
         let conn = Connection::open(&path).unwrap();
         let messages = load_messages(&conn, "s1").unwrap();
         assert_eq!(messages[0].parts[0].text, "asenkron yeni");

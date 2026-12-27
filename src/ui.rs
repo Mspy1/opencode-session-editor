@@ -499,7 +499,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("İlk kayıtta otomatik yedek alınır.")
+                        RichText::new("Her kayıtta önce hafif geri alma kaydı alınır.")
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );

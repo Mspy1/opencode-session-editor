@@ -1,0 +1,1238 @@
+use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde_json::Value;
+use std::path::Path;
+use std::time::Duration;
+
+const BUSY_TIMEOUT_MS: u64 = 5000;
+
+pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    if !path.is_file() {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    }
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    Ok(conn)
+}
+
+pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), time_updated \
+         FROM session_v2 ORDER BY time_updated DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(SessionSummary {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            directory: row.get(2)?,
+            updated_ms: row.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<MessageItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, type, seq, time_created, data FROM session_message \
+         WHERE session_id = ?1 ORDER BY seq ASC, time_created ASC, id ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+
+    let mut messages = Vec::new();
+    for row in rows {
+        let Ok((id, mtype, seq, time_created, raw)) = row else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let created_ms = data
+            .pointer("/time/created")
+            .and_then(Value::as_i64)
+            .unwrap_or(time_created);
+
+        let parts = match mtype.as_str() {
+            "user" => vec![PartItem {
+                ordinal: -1,
+                kind: "text".into(),
+                editable: true,
+                text: data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+            }],
+            "system" | "synthetic" => vec![PartItem {
+                ordinal: -1,
+                kind: "text".into(),
+                editable: false,
+                text: data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+            }],
+            "compaction" => vec![PartItem {
+                ordinal: -1,
+                kind: "summary".into(),
+                editable: true,
+                text: data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into(),
+            }],
+            "idle" => vec![PartItem {
+                ordinal: -1,
+                kind: "idle".into(),
+                editable: false,
+                text: format!(
+                    "durum: {}",
+                    data.get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bilinmiyor")
+                ),
+            }],
+            "assistant" => load_parts(conn, &id)?,
+            _ => continue,
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        messages.push(MessageItem {
+            id,
+            seq,
+            role: mtype,
+            created_ms,
+            parts,
+        });
+    }
+    Ok(messages)
+}
+
+fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT ordinal, type, data FROM session_part \
+         WHERE message_id = ?1 ORDER BY ordinal ASC",
+    )?;
+    let rows = stmt.query_map(params![message_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+
+    let mut parts = Vec::new();
+    for row in rows {
+        let Ok((ordinal, ptype, raw)) = row else {
+            continue;
+        };
+        let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let (kind, editable, text) = match ptype.as_str() {
+            "text" => (
+                "text".to_string(),
+                true,
+                data.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            "reasoning" => (
+                "reasoning".to_string(),
+                true,
+                data.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            "tool" => ("tool".to_string(), false, tool_summary(&data)),
+            other => (
+                other.to_string(),
+                false,
+                data.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        };
+        parts.push(PartItem {
+            ordinal,
+            kind,
+            editable,
+            text,
+        });
+    }
+    Ok(parts)
+}
+
+fn tool_summary(data: &Value) -> String {
+    let name = data.get("name").and_then(Value::as_str).unwrap_or("araç");
+    match data.pointer("/state/status").and_then(Value::as_str) {
+        Some(status) => format!("araç: {name} ({status})"),
+        None => format!("araç: {name}"),
+    }
+}
+
+pub(crate) fn fold_turkish(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            _ => out.extend(ch.to_lowercase()),
+        }
+    }
+    out
+}
+
+pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return sessions.iter().collect();
+    }
+    let q_turkish = fold_turkish(trimmed);
+    let q_plain = trimmed.to_lowercase();
+    sessions
+        .iter()
+        .filter(|s| {
+            fold_turkish(&s.title).contains(&q_turkish)
+                || fold_turkish(&s.directory).contains(&q_turkish)
+                || fold_turkish(&s.id).contains(&q_turkish)
+                || s.title.to_lowercase().contains(&q_plain)
+                || s.directory.to_lowercase().contains(&q_plain)
+                || s.id.to_lowercase().contains(&q_plain)
+        })
+        .collect()
+}
+
+pub fn backup_database(conn: &Connection, backup_path: &Path) -> rusqlite::Result<()> {
+    let existed = backup_path.exists();
+    let result = (|| {
+        let mut dest = Connection::open(backup_path)?;
+        let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
+        backup.run_to_completion(100, Duration::from_millis(50), None)
+    })();
+    if result.is_err() && !existed {
+        let _ = std::fs::remove_file(backup_path);
+    }
+    result
+}
+
+pub fn unique_backup_path(
+    db_path: &Path,
+    now: chrono::DateTime<chrono::Local>,
+) -> std::path::PathBuf {
+    let base = backup_path_for(db_path, now);
+    if !base.exists() {
+        return base;
+    }
+    let base_name = base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("opencode.db.bak")
+        .to_string();
+    for counter in 1..=9999 {
+        let candidate = base.with_file_name(format!("{base_name}-{counter}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base.with_file_name(format!("{base_name}-{}", now.timestamp_millis()))
+}
+
+pub fn friendly_error(err: &rusqlite::Error) -> String {
+    match err {
+        rusqlite::Error::InvalidPath(path) => {
+            format!("Veritabanı dosyası bulunamadı: {}", path.display())
+        }
+        rusqlite::Error::InvalidQuery => {
+            "Bu kayıt düzenlenemez (salt okunur veya tür uyumsuz).".to_string()
+        }
+        rusqlite::Error::QueryReturnedNoRows => {
+            "Kayıt bulunamadı (silinmiş veya değişmiş olabilir).".to_string()
+        }
+        rusqlite::Error::SqliteFailure(e, message) => {
+            let raw = message.as_deref().unwrap_or("");
+            if raw.contains("no such table") || raw.contains("no such column") {
+                return "Veritabanı şeması beklenenden farklı (gerekli tablo/sütun yok)."
+                    .to_string();
+            }
+            match e.code {
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                    "Veritabanı şu an meşgul; OpenCode yazıyorsa kısa süre sonra tekrar deneyin."
+                        .to_string()
+                }
+                rusqlite::ErrorCode::ReadOnly => {
+                    "Veritabanı salt okunur; yazma izni yok.".to_string()
+                }
+                rusqlite::ErrorCode::DatabaseCorrupt => {
+                    "Veritabanı veya kayıt verisi bozuk (JSON okunamadı).".to_string()
+                }
+                rusqlite::ErrorCode::CannotOpen => "Veritabanı açılamadı.".to_string(),
+                rusqlite::ErrorCode::PermissionDenied => {
+                    "Veritabanına erişim izni yok.".to_string()
+                }
+                rusqlite::ErrorCode::DiskFull => "Disk dolu; kayıt yapılamadı.".to_string(),
+                _ => "Beklenmeyen veritabanı hatası.".to_string(),
+            }
+        }
+        _ => "Beklenmeyen veritabanı hatası.".to_string(),
+    }
+}
+
+pub fn update_text(
+    conn: &Connection,
+    target: &TextTarget,
+    new_text: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    match target {
+        TextTarget::UserMessage { message_id } => {
+            let (mtype, raw): (String, String) = tx.query_row(
+                "SELECT type, data FROM session_message WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if mtype != "user" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let serialized = with_replaced_text(&raw, new_text)?;
+            let changed = tx.execute(
+                "UPDATE session_message SET data = ?1, time_updated = ?2 \
+                 WHERE id = ?3 AND type = 'user'",
+                params![serialized, now_ms, message_id],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+        TextTarget::AssistantPart {
+            message_id,
+            ordinal,
+        } => {
+            let (ptype, raw): (String, String) = tx.query_row(
+                "SELECT type, data FROM session_part WHERE message_id = ?1 AND ordinal = ?2",
+                params![message_id, ordinal],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if ptype != "text" && ptype != "reasoning" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let serialized = with_replaced_text(&raw, new_text)?;
+            let changed = tx.execute(
+                "UPDATE session_part SET data = ?1, time_updated = ?2 \
+                 WHERE message_id = ?3 AND ordinal = ?4 AND type IN ('text', 'reasoning')",
+                params![serialized, now_ms, message_id, ordinal],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+        TextTarget::CompactionSummary { message_id } => {
+            let (mtype, raw): (String, String) = tx.query_row(
+                "SELECT type, data FROM session_message WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if mtype != "compaction" {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let serialized = with_replaced_field(&raw, "summary", new_text)?;
+            let changed = tx.execute(
+                "UPDATE session_message SET data = ?1, time_updated = ?2 \
+                 WHERE id = ?3 AND type = 'compaction'",
+                params![serialized, now_ms, message_id],
+            )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+        }
+    }
+    tx.commit()
+}
+
+fn corrupt_json_error() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        None,
+    )
+}
+
+fn with_replaced_text(raw: &str, new_text: &str) -> rusqlite::Result<String> {
+    with_replaced_field(raw, "text", new_text)
+}
+
+fn with_replaced_field(raw: &str, field: &str, new_value: &str) -> rusqlite::Result<String> {
+    let mut data: Value = serde_json::from_str(raw).map_err(|_| corrupt_json_error())?;
+    let obj = data.as_object_mut().ok_or_else(corrupt_json_error)?;
+    obj.insert(field.to_string(), Value::String(new_value.to_string()));
+    serde_json::to_string(&data).map_err(|_| corrupt_json_error())
+}
+
+pub fn backup_path_for(db_path: &Path, now: chrono::DateTime<chrono::Local>) -> std::path::PathBuf {
+    let file_name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("opencode.db");
+    db_path.with_file_name(format!("{file_name}.bak-{}", now.format("%Y%m%d-%H%M%S")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use rusqlite::{Connection, params};
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use tempfile::{TempDir, tempdir};
+
+    const SCHEMA: &str = r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            directory TEXT,
+            time_updated INTEGER NOT NULL,
+            time_created INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            call_id TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal)
+        );
+    "#;
+
+    struct Fixture {
+        _dir: TempDir,
+        path: PathBuf,
+        conn: Connection,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        Fixture {
+            _dir: dir,
+            path,
+            conn,
+        }
+    }
+
+    fn add_session(conn: &Connection, id: &str, title: &str, directory: &str, updated: i64) {
+        conn.execute(
+            "INSERT INTO session_v2 (id, title, directory, time_updated) VALUES (?1, ?2, ?3, ?4)",
+            params![id, title, directory, updated],
+        )
+        .unwrap();
+    }
+
+    fn add_message(conn: &Connection, id: &str, session: &str, mtype: &str, seq: i64, data: &str) {
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+            params![id, session, mtype, seq, data],
+        )
+        .unwrap();
+    }
+
+    fn add_part(
+        conn: &Connection,
+        message: &str,
+        session: &str,
+        ordinal: i64,
+        ptype: &str,
+        data: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data) \
+             VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+            params![message, session, ordinal, ptype, data],
+        )
+        .unwrap();
+    }
+
+    fn message_data(conn: &Connection, id: &str) -> Value {
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM session_message WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&data).unwrap()
+    }
+
+    fn part_data(conn: &Connection, message: &str, ordinal: i64) -> Value {
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM session_part WHERE message_id = ?1 AND ordinal = ?2",
+                params![message, ordinal],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&data).unwrap()
+    }
+
+    #[test]
+    fn lists_sessions_newest_first() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Bir", "C:/a", 100);
+        add_session(&f.conn, "s2", "İki", "C:/b", 300);
+        add_session(&f.conn, "s3", "Üç", "C:/c", 200);
+
+        let sessions = list_sessions(&f.conn).unwrap();
+
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s2", "s3", "s1"]);
+        assert_eq!(sessions[0].title, "İki");
+        assert_eq!(sessions[0].directory, "C:/b");
+        assert_eq!(sessions[0].updated_ms, 300);
+    }
+
+    #[test]
+    fn filter_sessions_matches_title_or_directory_ignoring_case() {
+        let sessions = vec![
+            SessionSummary {
+                id: "a".into(),
+                title: "Alpha Proje".into(),
+                directory: "C:/work".into(),
+                updated_ms: 3,
+            },
+            SessionSummary {
+                id: "b".into(),
+                title: "Beta".into(),
+                directory: "C:/Projects/ALPHA".into(),
+                updated_ms: 2,
+            },
+            SessionSummary {
+                id: "c".into(),
+                title: "Gamma".into(),
+                directory: "D:/other".into(),
+                updated_ms: 1,
+            },
+        ];
+
+        let ids = |q: &str| -> Vec<String> {
+            filter_sessions(&sessions, q)
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect()
+        };
+
+        assert_eq!(ids("alpha"), vec!["a", "b"]);
+        assert_eq!(ids("GAMMA"), vec!["c"]);
+        assert_eq!(ids(""), vec!["a", "b", "c"]);
+        assert!(ids("yok-boyle-bir-sey").is_empty());
+    }
+
+    #[test]
+    fn filter_sessions_handles_turkish_dotted_and_dotless_i() {
+        let sessions = vec![
+            SessionSummary {
+                id: "d".into(),
+                title: "İki Proje".into(),
+                directory: "C:/x".into(),
+                updated_ms: 2,
+            },
+            SessionSummary {
+                id: "e".into(),
+                title: "Işık".into(),
+                directory: "D:/y".into(),
+                updated_ms: 1,
+            },
+        ];
+        let ids = |q: &str| -> Vec<String> {
+            filter_sessions(&sessions, q)
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect()
+        };
+
+        assert_eq!(ids("iki"), vec!["d"]);
+        assert_eq!(ids("İKİ"), vec!["d"]);
+        assert_eq!(ids("ışık"), vec!["e"]);
+        assert_eq!(ids("IŞIK"), vec!["e"]);
+        assert_eq!(ids("işık"), vec!["e"]);
+    }
+
+    #[test]
+    fn loads_user_and_assistant_text_parts() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "u1",
+            "s1",
+            "user",
+            1,
+            r#"{"time":{"created":1700},"text":"Merhaba dünya","files":[]}"#,
+        );
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            2,
+            r#"{"time":{"created":1800},"content":[],"finish":"stop"}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            0,
+            "reasoning",
+            r#"{"type":"reasoning","text":"düşünce","time":{"created":1801}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            1,
+            "text",
+            r#"{"type":"text","text":"yanıt metni","native":{"x":1}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            2,
+            "tool",
+            r#"{"type":"tool","name":"shell","state":{"status":"completed"}}"#,
+        );
+
+        let messages = load_messages(&f.conn, "s1").unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, "u1");
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].created_ms, 1700);
+        assert_eq!(messages[0].parts.len(), 1);
+        assert!(messages[0].parts[0].editable);
+        assert_eq!(messages[0].parts[0].kind, "text");
+        assert_eq!(messages[0].parts[0].text, "Merhaba dünya");
+
+        assert_eq!(messages[1].id, "a1");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].created_ms, 1800);
+        assert_eq!(messages[1].parts.len(), 3);
+        assert_eq!(messages[1].parts[0].kind, "reasoning");
+        assert!(messages[1].parts[0].editable);
+        assert_eq!(messages[1].parts[0].text, "düşünce");
+        assert_eq!(messages[1].parts[1].ordinal, 1);
+        assert_eq!(messages[1].parts[1].kind, "text");
+        assert!(messages[1].parts[1].editable);
+        assert_eq!(messages[1].parts[1].text, "yanıt metni");
+        assert_eq!(messages[1].parts[2].kind, "tool");
+        assert!(!messages[1].parts[2].editable);
+        assert!(messages[1].parts[2].text.contains("shell"));
+        assert!(messages[1].parts[2].text.contains("completed"));
+    }
+
+    #[test]
+    fn loads_readonly_context_and_skips_non_text_or_malformed() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "sm1",
+            "s1",
+            "system",
+            1,
+            r#"{"text":"sistem notu"}"#,
+        );
+        add_message(
+            &f.conn,
+            "c1",
+            "s1",
+            "compaction",
+            2,
+            r#"{"summary":"özet metni","status":"completed"}"#,
+        );
+        add_message(&f.conn, "i1", "s1", "idle", 3, r#"{"outcome":"succeeded"}"#);
+        add_message(&f.conn, "bad", "s1", "user", 4, "{bozuk");
+        add_message(
+            &f.conn,
+            "sy1",
+            "s1",
+            "synthetic",
+            5,
+            r#"{"text":"sentetik not"}"#,
+        );
+
+        let messages = load_messages(&f.conn, "s1").unwrap();
+
+        let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["system", "compaction", "idle", "synthetic"]);
+        assert_eq!(messages[0].parts[0].text, "sistem notu");
+        assert_eq!(messages[1].parts[0].text, "özet metni");
+        assert_eq!(messages[2].parts[0].kind, "idle");
+        assert_eq!(messages[2].parts[0].text, "durum: succeeded");
+        assert_eq!(messages[3].parts[0].text, "sentetik not");
+        assert!(!messages[0].parts[0].editable);
+        assert!(messages[1].parts[0].editable);
+        assert!(!messages[2].parts[0].editable);
+        assert!(!messages[3].parts[0].editable);
+    }
+
+    #[test]
+    fn updates_compaction_summary_and_rejects_wrong_targets() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "c1",
+            "s1",
+            "compaction",
+            1,
+            r#"{"time":{"created":10},"summary":"eski özet","status":"completed","reason":"manual"}"#,
+        );
+        add_message(&f.conn, "u1", "s1", "user", 2, r#"{"text":"kullanıcı"}"#);
+        let target = TextTarget::CompactionSummary {
+            message_id: "c1".into(),
+        };
+        let new_summary = "  İğüşöç yeni özet\nikinci satır  ";
+
+        update_text(&f.conn, &target, new_summary, 777).unwrap();
+
+        let data = message_data(&f.conn, "c1");
+        assert_eq!(data["summary"], new_summary);
+        assert_eq!(data["status"], "completed");
+        assert_eq!(data["reason"], "manual");
+        let (mtype, updated): (String, i64) = f
+            .conn
+            .query_row(
+                "SELECT type, time_updated FROM session_message WHERE id = 'c1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mtype, "compaction");
+        assert_eq!(updated, 777);
+        let messages = load_messages(&f.conn, "s1").unwrap();
+        assert_eq!(messages[0].role, "compaction");
+        assert_eq!(messages[0].parts[0].text, new_summary);
+        assert!(messages[0].parts[0].editable);
+
+        let user_as_summary = TextTarget::CompactionSummary {
+            message_id: "u1".into(),
+        };
+        let missing_summary = TextTarget::CompactionSummary {
+            message_id: "yok".into(),
+        };
+        let compaction_as_user = TextTarget::UserMessage {
+            message_id: "c1".into(),
+        };
+        assert!(update_text(&f.conn, &user_as_summary, "x", 1).is_err());
+        assert!(update_text(&f.conn, &missing_summary, "x", 1).is_err());
+        assert!(update_text(&f.conn, &compaction_as_user, "x", 1).is_err());
+        assert_eq!(message_data(&f.conn, "c1")["summary"], new_summary);
+    }
+
+    #[test]
+    fn skips_rows_with_invalid_column_types() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"sağlam"}"#);
+        f.conn
+            .execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES ('bad', 's1', 'user', 2, 0, 0, X'FFFE')",
+                [],
+            )
+            .unwrap();
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            3,
+            r#"{"time":{"created":5}}"#,
+        );
+        f.conn
+            .execute(
+                "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data) \
+                 VALUES ('a1', 's1', 0, 'text', 0, 0, X'FFFE')",
+                [],
+            )
+            .unwrap();
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            1,
+            "text",
+            r#"{"type":"text","text":"sağlam parça"}"#,
+        );
+
+        let messages = load_messages(&f.conn, "s1").unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, "u1");
+        assert_eq!(messages[0].parts[0].text, "sağlam");
+        assert_eq!(messages[1].id, "a1");
+        assert_eq!(messages[1].parts.len(), 1);
+        assert_eq!(messages[1].parts[0].text, "sağlam parça");
+    }
+
+    #[test]
+    fn corrupt_json_save_maps_to_turkish_error() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "bad", "s1", "user", 1, "{bozuk");
+        let target = TextTarget::UserMessage {
+            message_id: "bad".into(),
+        };
+
+        let err = update_text(&f.conn, &target, "yeni", 1).unwrap_err();
+        let message = friendly_error(&err);
+
+        assert!(message.contains("bozuk"), "message: {message}");
+        assert!(!message.contains("düzenlenemez"), "message: {message}");
+    }
+
+    #[test]
+    fn friendly_error_maps_sqlite_codes_to_turkish() {
+        let read_only = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            None,
+        );
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        let schema = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("no such table: session_v2".into()),
+        );
+
+        assert!(friendly_error(&read_only).contains("salt okunur"));
+        assert!(friendly_error(&busy).contains("meşgul"));
+        assert!(friendly_error(&schema).contains("şeması"));
+        assert!(!friendly_error(&schema).contains("no such table"));
+    }
+
+    #[test]
+    fn empty_and_missing_session_return_empty() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Boş", "C:/x", 1);
+
+        assert!(load_messages(&f.conn, "s1").unwrap().is_empty());
+        assert!(load_messages(&f.conn, "olmayan").unwrap().is_empty());
+    }
+
+    #[test]
+    fn loads_blank_and_turkish_text_exactly() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"  \n\t "}"#);
+        add_message(
+            &f.conn,
+            "u2",
+            "s1",
+            "user",
+            2,
+            r#"{"text":"İğüşöç ĞÜŞİÖÇ\nikinci satır"}"#,
+        );
+
+        let messages = load_messages(&f.conn, "s1").unwrap();
+
+        assert_eq!(messages[0].parts[0].text, "  \n\t ");
+        assert_eq!(messages[1].parts[0].text, "İğüşöç ĞÜŞİÖÇ\nikinci satır");
+    }
+
+    #[test]
+    fn malformed_part_is_skipped() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            1,
+            r#"{"time":{"created":5}}"#,
+        );
+        add_part(&f.conn, "a1", "s1", 0, "reasoning", "{bozuk");
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            1,
+            "text",
+            r#"{"type":"text","text":"sağlam"}"#,
+        );
+
+        let messages = load_messages(&f.conn, "s1").unwrap();
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].parts.len(), 1);
+        assert_eq!(messages[0].parts[0].ordinal, 1);
+        assert_eq!(messages[0].parts[0].text, "sağlam");
+    }
+
+    // Task 3 tests
+    #[test]
+    fn update_user_text_preserves_fields_and_bumps_updated() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "u1",
+            "s1",
+            "user",
+            7,
+            r#"{"time":{"created":1700},"text":"eski","files":[{"path":"a.txt"}],"agents":[]}"#,
+        );
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+
+        update_text(&f.conn, &target, "yeni metin", 9999).unwrap();
+
+        let data = message_data(&f.conn, "u1");
+        assert_eq!(data["text"], "yeni metin");
+        assert_eq!(data["time"]["created"], 1700);
+        assert_eq!(data["files"][0]["path"], "a.txt");
+        assert_eq!(data["agents"], serde_json::json!([]));
+        let (mtype, seq, updated): (String, i64, i64) = f
+            .conn
+            .query_row(
+                "SELECT type, seq, time_updated FROM session_message WHERE id = 'u1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(mtype, "user");
+        assert_eq!(seq, 7);
+        assert_eq!(updated, 9999);
+    }
+
+    #[test]
+    fn update_assistant_part_preserves_native() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            1,
+            r#"{"time":{"created":5}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            1,
+            "text",
+            r#"{"type":"text","text":"eski","native":{"a":1,"b":"x"}}"#,
+        );
+        let target = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 1,
+        };
+
+        update_text(&f.conn, &target, "yeni", 8888).unwrap();
+
+        let data = part_data(&f.conn, "a1", 1);
+        assert_eq!(data["text"], "yeni");
+        assert_eq!(data["type"], "text");
+        assert_eq!(data["native"], serde_json::json!({"a":1,"b":"x"}));
+        let updated: i64 = f
+            .conn
+            .query_row(
+                "SELECT time_updated FROM session_part WHERE message_id = 'a1' AND ordinal = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated, 8888);
+    }
+
+    #[test]
+    fn updates_reasoning_part_and_rejects_tool_and_non_user_targets() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"kullanıcı"}"#);
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            2,
+            r#"{"time":{"created":5}}"#,
+        );
+        add_message(&f.conn, "sm1", "s1", "system", 3, r#"{"text":"sistem"}"#);
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            0,
+            "reasoning",
+            r#"{"type":"reasoning","text":"akıl","native":{"r":1}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            1,
+            "tool",
+            r#"{"type":"tool","name":"shell","state":{"status":"completed"}}"#,
+        );
+        let tool_before = part_data(&f.conn, "a1", 1);
+
+        let reasoning = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+        let tool = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 1,
+        };
+        let system = TextTarget::UserMessage {
+            message_id: "sm1".into(),
+        };
+        let assistant_as_user = TextTarget::UserMessage {
+            message_id: "a1".into(),
+        };
+
+        update_text(&f.conn, &reasoning, "yeni akıl", 4242).unwrap();
+        let reasoning_data = part_data(&f.conn, "a1", 0);
+        assert_eq!(reasoning_data["text"], "yeni akıl");
+        assert_eq!(reasoning_data["type"], "reasoning");
+        assert_eq!(reasoning_data["native"], serde_json::json!({"r": 1}));
+        let updated: i64 = f
+            .conn
+            .query_row(
+                "SELECT time_updated FROM session_part WHERE message_id = 'a1' AND ordinal = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated, 4242);
+
+        assert!(update_text(&f.conn, &tool, "x", 1).is_err());
+        assert!(update_text(&f.conn, &system, "x", 1).is_err());
+        assert!(update_text(&f.conn, &assistant_as_user, "x", 1).is_err());
+        assert_eq!(part_data(&f.conn, "a1", 1), tool_before);
+        assert_eq!(message_data(&f.conn, "sm1")["text"], "sistem");
+    }
+
+    #[test]
+    fn missing_targets_return_err() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"var"}"#);
+
+        let missing_msg = TextTarget::UserMessage {
+            message_id: "yok".into(),
+        };
+        let missing_part = TextTarget::AssistantPart {
+            message_id: "u1".into(),
+            ordinal: 9,
+        };
+
+        assert!(update_text(&f.conn, &missing_msg, "x", 1).is_err());
+        assert!(update_text(&f.conn, &missing_part, "x", 1).is_err());
+        assert_eq!(message_data(&f.conn, "u1")["text"], "var");
+    }
+
+    #[test]
+    fn empty_blank_unicode_and_multiline_text_round_trip() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"eski"}"#);
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            2,
+            r#"{"time":{"created":5}}"#,
+        );
+        add_part(
+            &f.conn,
+            "a1",
+            "s1",
+            0,
+            "text",
+            r#"{"type":"text","text":"eski"}"#,
+        );
+        let user = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        let part = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+
+        for text in ["", "   ", "İğüşöç ĞÜŞİÖÇ\nikinci satır\n\"tırnak\" \\"] {
+            update_text(&f.conn, &user, text, 10).unwrap();
+            update_text(&f.conn, &part, text, 11).unwrap();
+            let msgs = load_messages(&f.conn, "s1").unwrap();
+            assert_eq!(msgs[0].parts[0].text, text);
+            assert_eq!(msgs[1].parts[0].text, text);
+        }
+    }
+
+    #[test]
+    fn locked_database_returns_error_without_changing_row() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"eski"}"#);
+        f.conn
+            .busy_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
+        let locker = Connection::open(&f.path).unwrap();
+        locker
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE session_message SET data = data WHERE id = 'u1';",
+            )
+            .unwrap();
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+
+        let result = update_text(&f.conn, &target, "yeni", 1);
+
+        assert!(result.is_err());
+        locker.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(message_data(&f.conn, "u1")["text"], "eski");
+    }
+
+    #[test]
+    fn backup_creates_readable_copy_with_current_data() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Yedek", "C:/x", 1);
+        add_message(
+            &f.conn,
+            "u1",
+            "s1",
+            "user",
+            1,
+            r#"{"text":"yedekteki metin"}"#,
+        );
+        let backup_path = f.path.with_file_name("opencode.db.bak-test");
+
+        backup_database(&f.conn, &backup_path).unwrap();
+
+        assert!(backup_path.exists());
+        let backup = Connection::open(&backup_path).unwrap();
+        let sessions = list_sessions(&backup).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "Yedek");
+        let messages = load_messages(&backup, "s1").unwrap();
+        assert_eq!(messages[0].parts[0].text, "yedekteki metin");
+    }
+
+    #[test]
+    fn backup_path_uses_timestamped_name_next_to_database() {
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 27, 15, 4, 5)
+            .single()
+            .unwrap();
+        let path = backup_path_for(Path::new("C:/veri/opencode.db"), now);
+        assert_eq!(path.parent().unwrap(), Path::new("C:/veri"));
+        assert_eq!(path.file_name().unwrap(), "opencode.db.bak-20261227-150405");
+    }
+
+    #[test]
+    fn unique_backup_path_avoids_overwriting_existing_backups() {
+        let f = fixture();
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 27, 15, 4, 5)
+            .single()
+            .unwrap();
+
+        let first = unique_backup_path(&f.path, now);
+        assert_eq!(
+            first.file_name().unwrap(),
+            "opencode.db.bak-20261227-150405"
+        );
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_backup_path(&f.path, now);
+        assert_eq!(
+            second.file_name().unwrap(),
+            "opencode.db.bak-20261227-150405-1"
+        );
+        std::fs::write(&second, b"x").unwrap();
+        let third = unique_backup_path(&f.path, now);
+        assert_eq!(
+            third.file_name().unwrap(),
+            "opencode.db.bak-20261227-150405-2"
+        );
+    }
+
+    #[test]
+    fn open_db_rejects_missing_file_and_sets_busy_timeout() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("yok.db");
+        assert!(open_db(&missing).is_err());
+        assert!(!missing.exists());
+
+        let f = fixture();
+        let conn = open_db(&f.path).unwrap();
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+    }
+
+    #[test]
+    fn update_text_waits_for_write_lock_then_succeeds() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"eski"}"#);
+        f.conn
+            .busy_timeout(std::time::Duration::from_millis(2000))
+            .unwrap();
+        let locker = Connection::open(&f.path).unwrap();
+        locker
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE session_message SET data = data WHERE id = 'u1';",
+            )
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            locker.execute_batch("ROLLBACK;").unwrap();
+        });
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        let started = std::time::Instant::now();
+
+        update_text(&f.conn, &target, "yeni", 1).unwrap();
+        release.join().unwrap();
+
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        assert_eq!(message_data(&f.conn, "u1")["text"], "yeni");
+    }
+}

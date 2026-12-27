@@ -569,6 +569,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 return;
             }
             egui::ScrollArea::vertical()
+                .id_salt(("messages", app.message_scroll_generation))
+                .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for msg in filtered {

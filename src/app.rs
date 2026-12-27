@@ -40,6 +40,7 @@ pub struct EditorApp {
     pub backup_done: bool,
     pub startup_error: Option<String>,
     pub show_about: bool,
+    pub(crate) message_scroll_generation: u64,
     pending_save: Option<Receiver<SaveOutcome>>,
 }
 
@@ -59,6 +60,7 @@ impl EditorApp {
             backup_done: false,
             startup_error: None,
             show_about: false,
+            message_scroll_generation: 0,
             pending_save: None,
         };
         app.reload_sessions();
@@ -80,6 +82,7 @@ impl EditorApp {
             backup_done: false,
             startup_error: Some(message),
             show_about: false,
+            message_scroll_generation: 0,
             pending_save: None,
         }
     }
@@ -152,6 +155,7 @@ impl EditorApp {
         self.selected_session = Some(id.to_string());
         self.editing = None;
         self.message_search.clear();
+        self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
         self.reload_messages();
     }
 
@@ -851,6 +855,20 @@ mod tests {
         app.select_session("s2");
         assert_eq!(app.selected_session.as_deref(), Some("s2"));
         assert!(app.editing.is_none());
+    }
+
+    #[test]
+    fn selecting_session_requests_fresh_scroll_to_bottom() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Diğer", "C:/y", 5);
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+
+        app.select_session("s1");
+        let after_first = app.message_scroll_generation;
+        app.select_session("s2");
+        let after_second = app.message_scroll_generation;
+
+        assert!(after_second > after_first);
     }
 
     #[test]

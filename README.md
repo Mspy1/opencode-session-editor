@@ -73,6 +73,8 @@ cargo build --release
 ## Kullanım
 
 1. Soldaki listeden bir oturum seçin (üstteki arama kutusu başlık, ID veya dizine göre süzer).
+   Oturum açıldığında en yeni mesajlar altta olacak şekilde otomatik olarak en alta kaydırılır;
+   daha eski mesajlar için yukarı kaydırın.
 2. Ortadaki mesaj kartlarında düzenlenebilir metnin altındaki **Düzenle** düğmesine basın.
 3. Sağdaki panelde metni düzenleyip **Kaydet**'e basın veya **İptal** ile vazgeçin.
 4. Durum çubuğunda kayıt/yedek sonucu görünür. `Yenile` düğmesi oturum listesini ve seçili oturumun mesajlarını yeniden okur.
@@ -103,7 +105,7 @@ yazılan yeni metin OpenCode sunucusunun `GET /api/session/{id}/message` yanıt�
 cargo test
 ```
 
-48 birim testi; geçici veritabanında oturum listeleme/arama (Türkçe İ/I dahil), mesaj okuma ve mesaj arama,
+49 birim testi; geçici veritabanında oturum listeleme/arama (Türkçe İ/I dahil), mesaj okuma ve mesaj arama,
 kullanıcı, asistan `text`/`reasoning` ve sıkıştırma özeti güncelleme, JSON'un diğer alanlarının korunması,
 hafif geri alma kaydı, salt okunur hedeflerin reddi, bozuk JSON/sütun satırlarının atlanması, Türkçe hata eşlemesi,
 kilitli veritabanında bekleme/başarısızlık davranışı, arka plan kaydetme, tam yedekleme (çakışmasız ad),

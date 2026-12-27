@@ -36,7 +36,9 @@ Düzenlenen metinler OpenCode arayüzünde görünmelidir.
   içe aktarma öncesi yedek alınır.
 - Arayüz: açık tema; üstte başlık/durum/veritabanı yolu, solda oturumlar (arama + dışa/içe aktar),
   ortada mesaj kartları (rol, tarih, Thinking/Düzenleniyor etiketleri, metin arama), sağda düzenleme
-  paneli (Cevap/Thinking sekmeleri, Kaydet/İptal).
+  paneli (Cevap/Thinking sekmeleri, Kaydet/İptal). Oturum seçildiğinde mesaj listesi en yeni mesaj
+  altta görünecek şekilde otomatik en alta kaydırılır (sohbet görünümü); kullanıcı yukarı kaydırarak
+  eski mesajları görür.
 
 ## Kapsam Dışı
 

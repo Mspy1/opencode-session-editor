@@ -73,7 +73,7 @@ cargo build --release
 ## Kullanım
 
 1. Soldaki listeden bir oturum seçin (üstteki arama kutusu başlık, ID veya dizine göre süzer).
-   Oturum açıldığında en yeni mesajlar altta olacak şekilde otomatik olarak en alta kaydırılır;
+   Oturum açıldığında en yeni mesajlar altta görünecek şekilde otomatik olarak en alta kaydırılır;
    daha eski mesajlar için yukarı kaydırın.
 2. Ortadaki mesaj kartlarında düzenlenebilir metnin altındaki **Düzenle** düğmesine basın.
 3. Sağdaki panelde metni düzenleyip **Kaydet**'e basın veya **İptal** ile vazgeçin.

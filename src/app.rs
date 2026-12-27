@@ -1094,7 +1094,10 @@ mod tests {
         let mut app = EditorApp::new(f.conn, f.path.clone());
         app.select_session("s1");
 
-        assert_eq!(app.filtered_messages().len(), 2);
+        let ordered = app.filtered_messages();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].id, "u1");
+        assert_eq!(ordered[1].id, "a1");
         app.message_search = "düşünce".into();
         let matches = app.filtered_messages();
         assert_eq!(matches.len(), 1);

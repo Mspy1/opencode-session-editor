@@ -41,6 +41,7 @@ pub struct EditorApp {
     pub startup_error: Option<String>,
     pub show_about: bool,
     pub(crate) message_scroll_generation: u64,
+    pub(crate) pending_scroll_to_bottom: bool,
     pending_save: Option<Receiver<SaveOutcome>>,
 }
 
@@ -61,6 +62,7 @@ impl EditorApp {
             startup_error: None,
             show_about: false,
             message_scroll_generation: 0,
+            pending_scroll_to_bottom: false,
             pending_save: None,
         };
         app.reload_sessions();
@@ -83,6 +85,7 @@ impl EditorApp {
             startup_error: Some(message),
             show_about: false,
             message_scroll_generation: 0,
+            pending_scroll_to_bottom: false,
             pending_save: None,
         }
     }
@@ -156,6 +159,7 @@ impl EditorApp {
         self.editing = None;
         self.message_search.clear();
         self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
+        self.pending_scroll_to_bottom = true;
         self.reload_messages();
     }
 
@@ -865,10 +869,13 @@ mod tests {
 
         app.select_session("s1");
         let after_first = app.message_scroll_generation;
+        assert!(app.pending_scroll_to_bottom);
+        app.pending_scroll_to_bottom = false;
         app.select_session("s2");
         let after_second = app.message_scroll_generation;
 
         assert!(after_second > after_first);
+        assert!(app.pending_scroll_to_bottom);
     }
 
     #[test]

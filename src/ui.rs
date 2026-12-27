@@ -102,15 +102,16 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         refresh_clicked = true;
                     }
                     let (label, fg, bg) = status_summary(app);
+                    let pill_width = 22.0 + label.chars().count() as f32 * 7.0;
                     Frame::NONE
                         .fill(bg)
                         .corner_radius(14)
-                        .inner_margin(Margin::symmetric(11, 5))
+                        .inner_margin(Margin::symmetric(11, 4))
                         .show(ui, |ui| {
-                            ui.with_layout(
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(pill_width, 20.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.set_min_height(20.0);
                                     let (rect, _) = ui.allocate_exact_size(
                                         egui::vec2(8.0, 8.0),
                                         egui::Sense::hover(),
@@ -568,6 +569,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 centered_message(ui, "Aramayla eşleşen mesaj yok.");
                 return;
             }
+            let scroll_to_bottom = app.pending_scroll_to_bottom;
             egui::ScrollArea::vertical()
                 .id_salt(("messages", app.message_scroll_generation))
                 .stick_to_bottom(true)
@@ -577,7 +579,13 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         draw_message_card(ui, app, msg, &mut pending_edit);
                         ui.add_space(10.0);
                     }
+                    if scroll_to_bottom {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
                 });
+            if scroll_to_bottom {
+                app.pending_scroll_to_bottom = false;
+            }
         });
     if let Some((target, original, label)) = pending_edit {
         app.begin_edit(target, original, label);

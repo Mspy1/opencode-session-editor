@@ -1,33 +1,15 @@
 use crate::app::{EditorApp, format_ms, kind_label, role_label, target_desc};
-use crate::db::filter_sessions;
 use crate::model::{MessageItem, TextTarget};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
-const BG_APP: Color32 = Color32::from_rgb(244, 246, 251);
-const BG_SESSIONS: Color32 = Color32::from_rgb(251, 252, 255);
-const BG_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
-const BG_SOFT: Color32 = Color32::from_rgb(246, 249, 252);
-const BG_USER_CARD: Color32 = Color32::from_rgb(235, 240, 255);
-const BG_ASSISTANT_CARD: Color32 = Color32::from_rgb(255, 255, 255);
-const BG_OTHER_CARD: Color32 = Color32::from_rgb(246, 244, 238);
-const BORDER: Color32 = Color32::from_rgb(204, 216, 228);
-const BORDER_SOFT: Color32 = Color32::from_rgb(223, 231, 239);
-const TEXT_MAIN: Color32 = Color32::from_rgb(28, 43, 58);
-const TEXT_MUTED: Color32 = Color32::from_rgb(100, 120, 139);
-const ACCENT: Color32 = Color32::from_rgb(88, 102, 218);
-const ACCENT_DARK: Color32 = Color32::from_rgb(61, 73, 181);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(226, 232, 255);
-const PURPLE_TEXT: Color32 = Color32::from_rgb(100, 76, 158);
-const GREEN: Color32 = Color32::from_rgb(42, 135, 84);
-const GREEN_BG: Color32 = Color32::from_rgb(231, 245, 236);
-const RED: Color32 = Color32::from_rgb(190, 65, 65);
-const RED_BG: Color32 = Color32::from_rgb(252, 236, 236);
-const AMBER: Color32 = Color32::from_rgb(160, 102, 22);
-const AMBER_BG: Color32 = Color32::from_rgb(253, 244, 226);
+use crate::theme::*;
+const BG_APP: Color32 = BG_SOFT;
+const BG_SESSIONS: Color32 = BG_WHITE;
 
 pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    app.poll_save(&ctx);
+    app.poll_save();
+    app.poll_load(&ctx);
     app.poll_ai(&ctx);
 
     if app.conn.is_none() {
@@ -67,7 +49,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         return;
     }
 
-    let saving = app.is_saving();
+    let saving = app.is_saving() || app.loading();
+    let width = ui.available_width();
     let mut refresh_clicked = false;
     let mut about_clicked = false;
     let mut export_clicked = false;
@@ -84,24 +67,32 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                chip(ui, "OC", BG_WHITE, ACCENT_DARK, ACCENT_DARK);
+                if let Some(icon) = &app.icon {
+                    ui.image((icon.id(), egui::vec2(30., 30.)));
+                }
                 ui.label(
                     RichText::new("OpenCode Session Editor")
-                        .size(20.0)
+                        .size(18.0)
                         .strong()
                         .color(TEXT_MAIN),
-                );
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_button(ui, "About", true) {
                         about_clicked = true;
                     }
-                    if secondary_button(ui, "Refresh", true) {
+                    if secondary_button(ui, "Refresh", !saving) {
                         refresh_clicked = true;
+                    }
+                    if !app.ai.jobs.is_empty()
+                        && secondary_button(ui, "AI queue", !saving && app.editing.is_none())
+                    {
+                        app.ai.visible = true;
+                        app.ai.queue_visible = true;
+                        if let Some(id) = app.selected_session.as_deref()
+                            && app.ai.target_session.as_deref() != Some(id)
+                        {
+                            app.ai.load_targets(id, &app.messages);
+                        }
                     }
                     let (label, fg, bg) = status_summary(app);
                     let pill_width = 22.0 + label.chars().count() as f32 * 7.0;
@@ -126,7 +117,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             });
 
-            if !app.status.is_empty() {
+            if !app.status.is_empty() && !app.status.starts_with("Ready.") && !saving {
                 ui.add_space(4.0);
                 let color = if app.status_is_error { RED } else { TEXT_MUTED };
                 ui.add(egui::Label::new(RichText::new(&app.status).size(12.0).color(color)).wrap());
@@ -141,126 +132,126 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     let mut clicked_session: Option<String> = None;
-    egui::Panel::left("sessions")
-        .resizable(true)
-        .default_size(330.0)
-        .min_size(260.0)
-        .frame(
-            Frame::NONE
-                .fill(BG_SESSIONS)
-                .inner_margin(Margin::symmetric(12, 12))
-                .stroke(Stroke::new(1.0, BORDER_SOFT)),
-        )
-        .show(ui, |ui| {
-            let filtered = filter_sessions(&app.sessions, &app.search);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Sessions")
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT_MAIN),
-                );
-                ui.label(
-                    RichText::new(filtered.len().to_string())
-                        .size(12.0)
-                        .color(TEXT_MUTED),
-                );
-            });
-            let can_export = app.selected_session.is_some() && !saving;
-            ui.horizontal(|ui| {
-                if secondary_button(ui, "Export", can_export) {
-                    export_clicked = true;
-                }
-                if secondary_button(ui, "Import", !saving) {
-                    import_clicked = true;
-                }
-            });
-            ui.label(
-                RichText::new("Message transfer")
-                    .size(12.)
-                    .strong()
-                    .color(ACCENT_DARK),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Last");
-                ui.add(egui::DragValue::new(&mut app.tail_count).range(1..=1_000_000));
-                if primary_button(ui, "Export messages", can_export) {
-                    tail_export = true;
-                }
-                if secondary_button(ui, "Append to end", can_export) {
-                    append = true;
-                }
-            });
-            ui.label(
-                RichText::new(
-                    "Append to end adds the messages in the file to the selected session.",
-                )
-                .size(11.)
-                .color(TEXT_MUTED),
-            );
-            ui.separator();
-            rounded_singleline(ui, &mut app.search, "Search title, directory, or ID");
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, 62., filtered.len(), |ui, range| {
-                    for session in &filtered[range] {
-                        let selected = app.selected_session.as_deref() == Some(session.id.as_str());
-                        let title = if session.title.trim().is_empty() {
-                            "(untitled)"
-                        } else {
-                            session.title.trim()
-                        };
-                        let card = Frame::NONE
-                            .fill(if selected {
-                                ACCENT_SOFT
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if selected {
-                                    ACCENT
-                                } else {
-                                    Color32::TRANSPARENT
-                                },
-                            ))
-                            .corner_radius(8)
-                            .inner_margin(Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+    let inspecting = app.ai.visible || app.editing.is_some();
+    if !inspecting || width >= 1100. {
+        egui::Panel::left("sessions")
+            .resizable(true)
+            .default_size(282.0)
+            .min_size(220.0)
+            .max_size(if inspecting {
+                width * 0.26
+            } else {
+                width * 0.42
+            })
+            .frame(
+                Frame::NONE
+                    .fill(BG_SESSIONS)
+                    .inner_margin(Margin::symmetric(12, 12))
+                    .stroke(Stroke::new(1.0, BORDER_SOFT)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Sessions")
+                            .size(15.0)
+                            .strong()
+                            .color(TEXT_MAIN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("Transfer", |ui| {
+                            let can_export = app.selected_session.is_some() && !saving;
+                            ui.set_min_width(196.);
+                            ui.strong("Whole session");
+                            export_clicked = secondary_button(ui, "Export", can_export);
+                            import_clicked = secondary_button(ui, "Import", !saving);
+                            ui.separator();
+                            ui.strong("Chat messages");
+                            ui.horizontal(|ui| {
+                                ui.label("Last");
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(title).size(13.5).strong().color(TEXT_MAIN),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!(
-                                    "{title}\n{}\n{}",
-                                    session.directory, session.id
-                                ));
-                                ui.set_min_height(46.);
-                                ui.label(
-                                    RichText::new(format_ms(session.updated_ms))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
+                                    egui::DragValue::new(&mut app.tail_count).range(1..=1_000_000),
                                 );
                             });
-                        let response = ui.interact(
-                            card.response.rect,
-                            ui.scope_id().with(("session_card", session.id.as_str())),
-                            egui::Sense::click(),
-                        );
-                        if response.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if response.clicked() {
-                            clicked_session = Some(session.id.clone());
-                        }
-                    }
+                            tail_export = secondary_button(ui, "Export messages", can_export);
+                            append = secondary_button(ui, "Append to end", can_export);
+                            if export_clicked || import_clicked || tail_export || append {
+                                ui.close();
+                            }
+                        });
+                    });
                 });
-        });
+                rounded_singleline(ui, &mut app.search, "Search title, directory, or ID");
+                let filtered = app.session_indices();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 62., filtered.len(), |ui, range| {
+                        for &index in &filtered[range] {
+                            let session = &app.sessions[index];
+                            let selected =
+                                app.selected_session.as_deref() == Some(session.id.as_str());
+                            let title = if session.title.trim().is_empty() {
+                                "(untitled)"
+                            } else {
+                                session.title.trim()
+                            };
+                            let card = Frame::NONE
+                                .fill(if selected {
+                                    ACCENT_SOFT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if selected {
+                                        ACCENT
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                ))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 4.;
+                                    ui.set_min_height(46.);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .size(13.5)
+                                                .strong()
+                                                .color(TEXT_MAIN),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_ui(|ui| {
+                                        ui.label(format!(
+                                            "{title}\n{}\n{}",
+                                            session.directory, session.id
+                                        ));
+                                    });
+                                    ui.label(
+                                        RichText::new(format_ms(session.updated_ms))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            let response = ui.interact(
+                                card.response.rect,
+                                ui.scope_id().with(("session_card", session.id.as_str())),
+                                egui::Sense::click(),
+                            );
+                            if response.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if response.clicked() {
+                                clicked_session = Some(session.id.clone());
+                            }
+                        }
+                    });
+            });
+    }
     if let Some(id) = clicked_session {
-        app.select_session(&id);
+        app.open_session(&id, &ctx);
     }
     if export_clicked || tail_export {
         if app.is_saving() {
@@ -318,180 +309,142 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut cancel_clicked = false;
     let mut switch_edit: Option<(TextTarget, String, String)> = None;
 
-    egui::Panel::right("editor")
-        .resizable(true)
-        .default_size(if app.ai.visible { 480.0 } else { 430.0 })
-        .min_size(360.0)
-        .frame(
-            Frame::NONE
-                .fill(BG_APP)
-                .inner_margin(Margin::symmetric(12, 12)),
-        )
-        .show(ui, |ui| {
-            if app.ai.visible {
-                let session = app.selected_session.clone();
-                crate::ai_ui::draw_panel(&mut app.ai, ui, &ctx, saving, session.as_deref());
-                return;
-            }
-            let editing = app.editing.is_some();
-            Frame::NONE
-                .fill(BG_WHITE)
-                .stroke(Stroke::new(1.5, if editing { ACCENT } else { BORDER }))
-                .corner_radius(10)
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height((ui.available_height() - 4.0).max(200.0));
-                    if !editing {
+    if app.ai.visible || app.editing.is_some() {
+        egui::Panel::right("editor")
+            .resizable(true)
+            .default_size(400.0)
+            .min_size(330.0)
+            .max_size((ui.available_width() - 350.).max(330.))
+            .frame(
+                Frame::NONE
+                    .fill(BG_APP)
+                    .inner_margin(Margin::symmetric(12, 12)),
+            )
+            .show(ui, |ui| {
+                if app.ai.visible {
+                    crate::ai_ui::draw_panel(
+                        &mut app.ai,
+                        ui,
+                        &ctx,
+                        saving,
+                        app.selected_session.as_deref(),
+                    );
+                    return;
+                }
+                Frame::NONE
+                    .fill(BG_WHITE)
+                    .stroke(Stroke::new(1., BORDER_SOFT))
+                    .corner_radius(10)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height((ui.available_height() - 4.0).max(200.0));
+
                         ui.label(
                             RichText::new("Edit Text")
                                 .size(15.0)
                                 .strong()
                                 .color(TEXT_MAIN),
                         );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(
-                                "Click Edit below a message in the center pane to edit it. \
-                                 Changes are written to the database only when you click Save.",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                        return;
-                    }
-
-                    ui.label(
-                        RichText::new("Edit Text")
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT_MAIN),
-                    );
-                    if let Some(edit) = app.editing.as_ref() {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} — {}",
-                                edit.label,
-                                target_desc(&edit.target)
-                            ))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-                    if edit_tabs.len() > 1 {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            for tab in &edit_tabs {
-                                let active = tab.active;
-                                let button = egui::Button::new(
-                                    RichText::new(&tab.name)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(if active { ACCENT_DARK } else { TEXT_MUTED }),
-                                )
-                                .fill(if active {
-                                    ACCENT_SOFT
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(if active {
-                                    Stroke::new(1.0, ACCENT)
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .corner_radius(6)
-                                .min_size(egui::vec2(72.0, 26.0));
-                                if ui.add_enabled(!dirty && !saving, button).clicked() {
-                                    switch_edit = Some((
-                                        tab.target.clone(),
-                                        tab.original.clone(),
-                                        tab.label.clone(),
-                                    ));
+                        if let Some(edit) = app.editing.as_ref() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} — {}",
+                                    edit.label,
+                                    target_desc(&edit.target)
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                        if edit_tabs.len() > 1 {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for tab in &edit_tabs {
+                                    let active = tab.active;
+                                    let button = egui::Button::new(
+                                        RichText::new(&tab.name)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if active { ACCENT_DARK } else { TEXT_MUTED }),
+                                    )
+                                    .fill(if active {
+                                        ACCENT_SOFT
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(if active {
+                                        Stroke::new(1.0, ACCENT)
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(6)
+                                    .min_size(egui::vec2(72.0, 26.0));
+                                    if ui.add_enabled(!dirty && !saving, button).clicked() {
+                                        switch_edit = Some((
+                                            tab.target.clone(),
+                                            app.messages[tab.message].parts[tab.part].text.clone(),
+                                            tab.label.clone(),
+                                        ));
+                                    }
                                 }
+                            });
+                        }
+                        ui.add_space(8.0);
+
+                        let footer_height = 100.0;
+                        let edit_height = (ui.available_height() - footer_height).max(140.0);
+                        Frame::NONE
+                            .fill(BG_WHITE)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .max_height(edit_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if let Some(edit) = app.editing.as_mut() {
+                                            ui.add_enabled(
+                                                !saving,
+                                                egui::TextEdit::multiline(&mut edit.buffer)
+                                                    .desired_width(f32::INFINITY)
+                                                    .desired_rows(18)
+                                                    .frame(Frame::NONE)
+                                                    .font(egui::TextStyle::Body),
+                                            );
+                                        }
+                                    });
+                            });
+                        ui.add_space(6.0);
+
+                        if saving {
+                            ui.label(RichText::new("Saving...").size(12.0).color(AMBER));
+                        } else if dirty {
+                            ui.label(RichText::new("Unsaved changes.").size(12.0).color(AMBER));
+                        } else {
+                            ui.label(
+                                RichText::new("Showing the original content.")
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "Save", dirty && !saving) {
+                                save_clicked = true;
+                            }
+                            if secondary_button(ui, "Cancel", !saving) {
+                                cancel_clicked = true;
                             }
                         });
-                    }
-                    ui.add_space(8.0);
-
-                    Frame::NONE
-                        .fill(BG_SOFT)
-                        .stroke(Stroke::new(1.0, BORDER_SOFT))
-                        .corner_radius(8)
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "The original content is kept until you save. \
-                                         Clicking Save writes the text to the database.",
-                                    )
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    ui.add_space(8.0);
-
-                    let footer_height = 92.0;
-                    let edit_height = (ui.available_height() - footer_height).max(140.0);
-                    Frame::NONE
-                        .fill(BG_WHITE)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(8)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .max_height(edit_height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if let Some(edit) = app.editing.as_mut() {
-                                        ui.add_enabled(
-                                            !saving,
-                                            egui::TextEdit::multiline(&mut edit.buffer)
-                                                .desired_width(f32::INFINITY)
-                                                .desired_rows(18)
-                                                .frame(Frame::NONE)
-                                                .font(egui::TextStyle::Body),
-                                        );
-                                    }
-                                });
-                        });
-                    ui.add_space(6.0);
-
-                    if saving {
-                        ui.label(RichText::new("Saving...").size(12.0).color(AMBER));
-                    } else if dirty {
-                        ui.label(RichText::new("Unsaved changes.").size(12.0).color(AMBER));
-                    } else {
-                        ui.label(
-                            RichText::new("Showing the original content.")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Save", dirty && !saving) {
-                            save_clicked = true;
-                        }
-                        if secondary_button(ui, "Cancel", !saving) {
-                            cancel_clicked = true;
-                        }
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("A lightweight undo record is written before each save.")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                });
-        });
+            });
+    }
 
     if save_clicked {
-        app.start_save(chrono::Utc::now().timestamp_millis());
+        app.start_save(chrono::Utc::now().timestamp_millis(), ctx.clone());
     }
     if cancel_clicked {
         app.cancel_edit();
@@ -510,8 +463,28 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(14, 12)),
         )
         .show(ui, |ui| {
+            if app.loading() {
+                centered_message(ui,"Loading messages…");
+                return;
+            }
             if app.selected_session.is_none() {
-                centered_message(ui, "Select a session on the left.");
+                ui.add_space((ui.available_height()*0.37-70.).max(12.));
+                ui.vertical_centered(|ui|{
+                    if let Some(icon)=&app.icon {ui.image((icon.id(),egui::vec2(76.,76.)));}
+                    if let Some(session)=app.sessions.first() {
+                        ui.label(RichText::new("Continue where you left off").size(22.).strong());
+                        ui.add(egui::Label::new(RichText::new(&session.title).size(14.).color(TEXT_MUTED)).truncate());
+                        ui.add_space(8.);
+                        if primary_button(ui,"Open latest session",true) {
+                            let id=session.id.clone();
+                            app.open_session(&id,&ctx);
+                            ui.ctx().request_repaint();
+                        }
+                    } else {
+                        ui.heading("No sessions yet");
+                        ui.weak("Start a conversation in OpenCode, then refresh or use Transfer to import a session.");
+                    }
+                });
                 return;
             }
             let filtered = app.filtered_indices();
@@ -566,18 +539,11 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     let mut y = 0.;
                     let mut skipped = 0.;
                     let mut correction = 0.;
-                    let groups: Vec<_> = filtered
-                        .chunk_by(|&a, &b| {
-                            b == a + 1
-                                && app.messages[a].role == "assistant"
-                                && app.messages[b].role == "assistant"
-                        })
-                        .collect();
+                    let groups = app.groups.clone();
                     let tail_start = groups
                         .len()
                         .saturating_sub((view.height() / 70.).ceil() as usize + 6);
-                    for (row, group) in groups.into_iter().enumerate() {
-                        let i = group[0];
+                    for (row, &(i, len)) in groups.iter().enumerate() {
                         let height = app.heights[i];
                         let outside = if scroll_to_bottom {
                             row < tail_start
@@ -604,7 +570,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 draw_message_card(
                                     ui,
                                     app,
-                                    &app.messages[i..i + group.len()],
+                                    &app.messages[i..i + len],
                                     &mut pending_edit,
                                     &mut pending_ai,
                                     hover,
@@ -647,7 +613,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         let count = app.tail_size(index);
         let confirmed=rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
-            .set_title("Export up to here and delete")
+            .set_title("Export and delete from here")
             .set_description(format!("This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. A full backup is taken and the JSON file is verified.\n\nContinue?"))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
@@ -681,6 +647,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .color(TEXT_MAIN),
                 );
                 ui.label(format!("Version v{}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Graphics: {}", app.renderer));
                 ui.add_space(6.0);
                 ui.label(
                     "A local desktop app for reading OpenCode sessions and editing their text.",
@@ -698,7 +665,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
 
 struct EditTab {
     target: TextTarget,
-    original: String,
+    message: usize,
+    part: usize,
     label: String,
     name: String,
     active: bool,
@@ -708,13 +676,13 @@ fn build_edit_tabs(app: &EditorApp) -> Vec<EditTab> {
     let Some(edit) = app.editing.as_ref() else {
         return Vec::new();
     };
-    let Some(msg) = app.messages.iter().find(|message| {
+    let Some((message, msg)) = app.messages.iter().enumerate().find(|(_, message)| {
         app.is_target_in_message(&message.id) && message.id == message_id(&edit.target)
     }) else {
         return Vec::new();
     };
     let mut tabs = Vec::new();
-    for part in &msg.parts {
+    for (index, part) in msg.parts.iter().enumerate() {
         if !part.editable {
             continue;
         }
@@ -731,7 +699,8 @@ fn build_edit_tabs(app: &EditorApp) -> Vec<EditTab> {
         tabs.push(EditTab {
             active: target == edit.target,
             target,
-            original: part.text.clone(),
+            message,
+            part: index,
             label: role_label(&msg.role).to_string(),
             name,
         });
@@ -761,32 +730,32 @@ fn draw_message_card(
     let last = group.last().unwrap();
     let grouped = msg.role == "assistant"
         && (group.len() > 1 || last.parts.iter().any(|p| p.kind == "reasoning"));
-    let fill = match msg.role.as_str() {
-        "user" => BG_USER_CARD,
-        "assistant" => BG_ASSISTANT_CARD,
-        _ => BG_OTHER_CARD,
+    let fill = if msg.role == "user" {
+        Color32::from_rgb(241, 244, 255)
+    } else {
+        BG_WHITE
     };
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(
             if is_editing { 2.0 } else { 1.0 },
-            if is_editing { ACCENT } else { BORDER },
+            if is_editing { ACCENT } else { BORDER_SOFT },
         ))
         .corner_radius(10)
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                role_pill(ui, role_label(&msg.role));
+                ui.label(RichText::new(role_label(&msg.role)).size(13.).strong().color(if msg.role=="user" {ACCENT_DARK} else {TEXT_MAIN}));
                 ui.label(
-                    RichText::new(format_ms(msg.created_ms))
+                    RichText::new(if hover && ui.available_width()<380. {String::new()} else {format_ms(msg.created_ms)})
                         .size(11.0)
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if hover {
                         cut=ui.add_enabled(!app.is_saving() && !app.has_unsaved_changes(),
-                            egui::Button::new(RichText::new(if group.len()>1 {"Export from group and delete"}else{"Export up to here and delete"}).size(12.).color(Color32::from_rgb(166,44,42))))
+                            egui::Button::new(RichText::new(if group.len()>1 {"Export and delete from group start"}else{"Export and delete from here"}).size(12.).color(Color32::from_rgb(166,44,42))))
                             .on_hover_text("Exports from this message through the last one. Finish unsaved edits first.")
                             .clicked();
                     } else if is_editing {
@@ -797,7 +766,7 @@ fn draw_message_card(
             ui.add_space(6.0);
             if grouped {
                 let steps=group.len()-1+usize::from(last.parts.iter().any(|p|p.kind!="text"));
-                egui::CollapsingHeader::new(RichText::new(format!("Thinking and steps · {steps}")).color(PURPLE_TEXT).strong())
+                egui::CollapsingHeader::new(RichText::new(format!("Thinking and steps · {steps}")).color(TEXT_MUTED))
                     .id_salt("steps")
                     .default_open(!app.message_search.trim().is_empty())
                     .show(ui,|ui|{
@@ -830,7 +799,7 @@ fn draw_parts(
         ui.push_id((&msg.id, index), |ui| {
             if part.editable {
                 ui.add(
-                    egui::Label::new(RichText::new(&part.text).size(13.5).color(TEXT_MAIN)).wrap(),
+                    egui::Label::new(RichText::new(&part.text).size(15.).color(TEXT_MAIN)).wrap(),
                 );
                 ui.add_space(4.0);
                 let target = EditorApp::part_target(msg, part);
@@ -849,7 +818,7 @@ fn draw_parts(
                         "Edit response"
                     };
                     let can_edit = !app.is_saving() && !app.ai.has_active_apply();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if secondary_button(ui, text, can_edit) {
                             *pending_edit = Some((
                                 target.clone(),
@@ -866,7 +835,7 @@ fn draw_parts(
                                         .color(ACCENT_DARK),
                                 )
                                 .fill(ACCENT_SOFT)
-                                .stroke(Stroke::new(1.0, ACCENT))
+                                .stroke(Stroke::NONE)
                                 .corner_radius(8)
                                 .min_size(egui::vec2(0.0, 30.0)),
                             )
@@ -911,17 +880,6 @@ fn read_only_label(kind: &str) -> String {
         "idle" => "Status".to_string(),
         other => kind_label(other).to_string(),
     }
-}
-
-fn role_pill(ui: &mut egui::Ui, text: &str) {
-    Frame::NONE
-        .fill(Color32::from_rgb(241, 246, 251))
-        .stroke(Stroke::new(1.0, BORDER_SOFT))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(ACCENT_DARK));
-        });
 }
 
 fn chip(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, stroke: Color32) {
@@ -1001,6 +959,9 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
 }
 
 fn status_summary(app: &EditorApp) -> (&'static str, Color32, Color32) {
+    if app.loading() {
+        return ("Loading", ACCENT_DARK, ACCENT_SOFT);
+    }
     if app.status_is_error {
         return ("Error", RED, RED_BG);
     }
@@ -1029,6 +990,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
     visuals.override_text_color = Some(TEXT_MAIN);
     visuals.selection.bg_fill = ACCENT_SOFT;
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., BORDER_SOFT);
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(248, 250, 252);
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(248, 250, 252);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
@@ -1048,6 +1010,16 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style_of(egui::Theme::Light)).clone();
+    for (kind, size) in [
+        (egui::TextStyle::Body, 14.),
+        (egui::TextStyle::Button, 13.),
+        (egui::TextStyle::Small, 12.),
+        (egui::TextStyle::Heading, 18.),
+    ] {
+        style
+            .text_styles
+            .insert(kind, egui::FontId::proportional(size));
+    }
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.spacing.interact_size.y = 30.0;

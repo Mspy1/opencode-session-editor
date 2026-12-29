@@ -1,6 +1,6 @@
 [package]
 name = "opencode-editor"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["default_fo
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 serde_json = "1.0.157"
+similar = "2.7"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

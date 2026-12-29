@@ -10,8 +10,8 @@ use eframe::egui;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct EditState {
@@ -28,7 +28,13 @@ struct SaveOutcome {
     result: Result<(), String>,
 }
 
+struct PendingLoad {
+    generation: u64,
+    result: Receiver<Result<Vec<MessageItem>, String>>,
+}
+
 pub struct EditorApp {
+    pending_load: Option<PendingLoad>,
     pub conn: Option<Connection>,
     pub db_path: PathBuf,
     pub sessions: Vec<SessionSummary>,
@@ -42,12 +48,16 @@ pub struct EditorApp {
     pub backup_done: bool,
     pub startup_error: Option<String>,
     pub show_about: bool,
+    pub renderer: String,
+    pub icon: Option<egui::TextureHandle>,
     pub(crate) message_scroll_generation: u64,
     pub(crate) pending_scroll_to_bottom: bool,
     pub(crate) tail_count: usize,
     loaded_version: Option<i64>,
     pub(crate) heights: Vec<f32>,
     matches: Option<(String, std::sync::Arc<[usize]>)>,
+    session_matches: Option<(String, Arc<[usize]>)>,
+    pub(crate) groups: Arc<[(usize, usize)]>,
     pending_save: Option<Receiver<SaveOutcome>>,
     pub ai: crate::ai::AiWorkspace,
 }
@@ -56,6 +66,7 @@ impl EditorApp {
     pub fn new(conn: Connection, db_path: PathBuf) -> Self {
         let mut app = Self {
             conn: Some(conn),
+            pending_load: None,
             db_path,
             sessions: Vec::new(),
             search: String::new(),
@@ -68,10 +79,14 @@ impl EditorApp {
             backup_done: false,
             startup_error: None,
             show_about: false,
+            renderer: String::new(),
+            icon: None,
             tail_count: 10,
             loaded_version: None,
             heights: Vec::new(),
             matches: None,
+            session_matches: None,
+            groups: Arc::default(),
             message_scroll_generation: 0,
             pending_scroll_to_bottom: false,
             pending_save: None,
@@ -84,6 +99,7 @@ impl EditorApp {
     pub fn with_error(db_path: PathBuf, message: String) -> Self {
         Self {
             conn: None,
+            pending_load: None,
             db_path,
             sessions: Vec::new(),
             search: String::new(),
@@ -96,10 +112,14 @@ impl EditorApp {
             backup_done: false,
             startup_error: Some(message),
             show_about: false,
+            renderer: String::new(),
+            icon: None,
             tail_count: 10,
             loaded_version: None,
             heights: Vec::new(),
             matches: None,
+            session_matches: None,
+            groups: Arc::default(),
             message_scroll_generation: 0,
             pending_scroll_to_bottom: false,
             pending_save: None,
@@ -152,6 +172,7 @@ impl EditorApp {
             self.warn_unsaved();
             return;
         }
+        self.ai.close_panel();
         self.editing = Some(EditState {
             target,
             buffer: original.clone(),
@@ -168,22 +189,92 @@ impl EditorApp {
         self.set_status("Editing cancelled.");
     }
 
-    pub fn select_session(&mut self, id: &str) {
+    fn begin_selection(&mut self, id: &str) -> bool {
         if self.save_pending() {
-            return;
+            return false;
         }
         if self.has_unsaved_changes() {
             self.warn_unsaved();
-            return;
+            return false;
         }
         self.selected_session = Some(id.to_string());
         self.editing = None;
         self.message_search.clear();
         self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
         self.pending_scroll_to_bottom = true;
+        true
+    }
+
+    pub fn select_session(&mut self, id: &str) {
+        if !self.begin_selection(id) {
+            return;
+        }
         self.reload_messages();
-        if let Some(id) = self.selected_session.clone() {
-            self.ai.load_targets(&id, &self.messages);
+    }
+
+    pub fn loading(&self) -> bool {
+        self.pending_load.is_some()
+    }
+
+    pub fn open_session(&mut self, id: &str, ctx: &egui::Context) {
+        if !self.begin_selection(id) {
+            return;
+        }
+        self.ai.close_panel();
+        self.messages.clear();
+        self.groups = Arc::default();
+        self.matches = None;
+        self.heights.clear();
+        self.set_status("");
+        // Coalesce rapid selections: only the newest request follows the active read.
+        if !self.loading() {
+            self.start_load(ctx);
+        }
+    }
+
+    fn start_load(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.selected_session.clone() else {
+            return;
+        };
+        // The delete guard compares data_version on this same connection.
+        self.loaded_version = self
+            .conn
+            .as_ref()
+            .and_then(|c| c.query_row("PRAGMA data_version", [], |r| r.get(0)).ok());
+        let path = self.db_path.clone();
+        let (tx, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.pending_load = Some(PendingLoad {
+            generation: self.message_scroll_generation,
+            result,
+        });
+        std::thread::spawn(move || {
+            let messages = crate::db::open_db(&path)
+                .and_then(|conn| load_messages(&conn, &id))
+                .map_err(|e| format!("Could not load messages: {}", friendly_error(&e)));
+            let _ = tx.send(messages);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn poll_load(&mut self, ctx: &egui::Context) {
+        let Some(load) = &self.pending_load else {
+            return;
+        };
+        let result = match load.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Session loading stopped unexpectedly.".into()),
+        };
+        let obsolete = load.generation != self.message_scroll_generation;
+        self.pending_load = None;
+        if obsolete {
+            self.start_load(ctx);
+            return;
+        }
+        match result {
+            Ok(messages) => self.messages = messages,
+            Err(message) => self.set_error(message),
         }
     }
 
@@ -193,6 +284,18 @@ impl EditorApp {
             .iter()
             .map(|&i| &self.messages[i])
             .collect()
+    }
+
+    pub(crate) fn session_indices(&mut self) -> Arc<[usize]> {
+        let query = self.search.trim();
+        if let Some((last, rows)) = &self.session_matches
+            && last == query
+        {
+            return rows.clone();
+        }
+        let rows: Arc<[usize]> = crate::db::filter_sessions(&self.sessions, query).into();
+        self.session_matches = Some((query.to_owned(), rows.clone()));
+        rows
     }
 
     pub(crate) fn filtered_indices(&mut self) -> std::sync::Arc<[usize]> {
@@ -221,6 +324,14 @@ impl EditorApp {
                 })
             })
             .map(|(i, _)| i)
+            .collect();
+        self.groups = indices
+            .chunk_by(|&a, &b| {
+                b == a + 1
+                    && self.messages[a].role == "assistant"
+                    && self.messages[b].role == "assistant"
+            })
+            .map(|group| (group[0], group.len()))
             .collect();
         let result: std::sync::Arc<[usize]> = indices.into();
         self.matches = Some((trimmed.into(), result.clone()));
@@ -274,10 +385,12 @@ impl EditorApp {
         match result {
             Ok(sessions) => {
                 self.sessions = sessions;
+                self.session_matches = None;
                 if let Some(selected) = &self.selected_session {
                     if !self.sessions.iter().any(|s| &s.id == selected) {
                         self.selected_session = None;
                         self.messages.clear();
+                        self.ai.close_panel();
                         self.matches = None;
                     }
                 }
@@ -294,6 +407,7 @@ impl EditorApp {
     }
 
     fn try_reload_messages(&mut self) -> Result<(), String> {
+        self.pending_load = None;
         self.matches = None;
         self.heights.clear();
         let Some(id) = self.selected_session.clone() else {
@@ -310,7 +424,7 @@ impl EditorApp {
         match result {
             Ok(messages) => {
                 self.messages = messages;
-                if let Some(id) = self.selected_session.clone() {
+                if self.ai.visible {
                     self.ai.load_targets(&id, &self.messages);
                 }
                 Ok(())
@@ -617,29 +731,32 @@ impl EditorApp {
         }
     }
 
-    pub fn start_save(&mut self, now_ms: i64) {
+    pub fn start_save(&mut self, now_ms: i64, ctx: egui::Context) {
         if self.pending_save.is_some() {
             self.set_error("Saving is in progress; please wait.");
             return;
         }
-        let Some(edit) = self.editing.clone() else {
+        let Some(edit) = self.editing.as_ref() else {
             return;
         };
+        let (label, target, buffer) =
+            (edit.label.clone(), edit.target.clone(), edit.buffer.clone());
         let db_path = self.db_path.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let conn = crate::db::open_db(&db_path).map_err(|e| friendly_error(&e))?;
-                update_text_with_undo(&conn, &db_path, &edit.target, &edit.buffer, now_ms)
+                update_text_with_undo(&conn, &db_path, &target, &buffer, now_ms)
                     .map_err(|e| format!("Could not save: {}", friendly_error(&e)))?;
                 Ok(())
             })();
             let _ = sender.send(SaveOutcome {
-                label: edit.label.clone(),
-                target: edit.target.clone(),
-                new_text: edit.buffer.clone(),
+                label,
+                target,
+                new_text: buffer,
                 result,
             });
+            ctx.request_repaint();
         });
         self.pending_save = Some(receiver);
         self.set_status("Saving...");
@@ -666,16 +783,23 @@ impl EditorApp {
     }
 
     pub fn poll_ai(&mut self, ctx: &egui::Context) {
-        let can_apply = self.editing.is_none() && self.pending_save.is_none();
+        let can_apply = self.editing.is_none() && self.pending_save.is_none() && !self.loading();
         let tick = self.ai.tick(&self.db_path, ctx, can_apply);
         for job in tick.applied {
             if self.selected_session.as_deref() == Some(job.session_id.as_str()) {
+                if self.loading() {
+                    // An active write may have completed after the reader took its snapshot.
+                    self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
+                    continue;
+                }
                 for edit in &job.edits {
                     self.apply_saved_edit_to_memory(&edit.target, &edit.new_text);
                 }
                 self.heights.clear();
-                if let Some(id) = self.selected_session.clone() {
-                    self.ai.load_targets(&id, &self.messages);
+                if self.ai.visible
+                    && let Some(id) = self.selected_session.as_deref()
+                {
+                    self.ai.load_targets(id, &self.messages);
                 }
                 self.set_status(format!(
                     "OpenCode updated {} text(s) (undo record saved).",
@@ -690,14 +814,11 @@ impl EditorApp {
         }
     }
 
-    pub fn poll_save(&mut self, ctx: &egui::Context) {
+    pub fn poll_save(&mut self) {
         let outcome = match self.pending_save.as_ref() {
             Some(receiver) => match receiver.try_recv() {
                 Ok(outcome) => outcome,
-                Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(16));
-                    return;
-                }
+                Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.pending_save = None;
                     self.set_error("Saving ended unexpectedly.");
@@ -961,11 +1082,11 @@ mod tests {
                 })
             };
             if frame == 1 {
-                assert!(text_pos("Export up to here and delete").is_none());
+                assert!(text_pos("Export and delete from here").is_none());
                 pointer = Some(text_pos("eski").unwrap());
             }
             if frame == 3 {
-                assert!(text_pos("Export up to here and delete").is_some());
+                assert!(text_pos("Export and delete from here").is_some());
             }
         }
     }
@@ -1016,8 +1137,168 @@ mod tests {
             "AI panel missing: {labels:?}"
         );
         assert!(labels.iter().any(|l| l.contains("1 selected")));
-        assert!(labels.iter().any(|l| l.contains("1 · Model")));
-        assert!(labels.iter().any(|l| l.contains("2 · Texts to edit")));
+        assert!(labels.contains(&"Compose"));
+        assert!(labels.contains(&"Queue"));
+        assert!(labels.contains(&"Model"));
+        assert!(labels.contains(&"Texts to edit"));
+        assert!(!labels.contains(&"Clear finished"));
+    }
+
+    #[test]
+    fn background_session_open_discards_stale_results_and_guards_edits() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Second", "C:/y", 20);
+        let mut app = EditorApp::new(f.conn, f.path);
+        let ctx = egui::Context::default();
+        app.open_session("s1", &ctx);
+        app.open_session("s2", &ctx);
+        assert!(app.loading());
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit);
+            app.poll_load(&ctx);
+            assert!(app.messages.is_empty());
+            std::thread::yield_now();
+        }
+        assert_eq!(app.selected_session.as_deref(), Some("s2"));
+        assert!(!app.status_is_error);
+        app.open_session("s1", &ctx);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit);
+            app.poll_load(&ctx);
+            std::thread::yield_now();
+        }
+        assert_eq!(app.messages.len(), 2);
+        assert!(app.pending_scroll_to_bottom);
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "draft".into();
+        app.open_session("s2", &ctx);
+        assert!(!app.loading());
+        assert_eq!(app.selected_session.as_deref(), Some("s1"));
+        assert!(app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn welcome_and_queue_keep_actions_in_context() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let render = |app: &mut EditorApp| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::draw(app, ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        Some(t.galley.text().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(render(&mut app).iter().any(|s| s == "Open latest session"));
+        app.select_session("s1");
+        app.ai.visible = true;
+        app.ai.queue_visible = true;
+        let labels = render(&mut app);
+        assert!(labels.iter().any(|s| s == "Jobs"));
+        assert!(!labels.iter().any(|s| s == "Instruction" || s == "Sessions"));
+    }
+
+    #[test]
+    fn session_filter_cache_refreshes_after_reload() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.search = "Deneme".into();
+        let first = app.session_indices();
+        assert_eq!(first.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first, &app.session_indices()));
+        add_session(
+            app.conn.as_ref().unwrap(),
+            "s2",
+            "p1",
+            "Deneme 2",
+            "C:/y",
+            20,
+        );
+        app.reload_sessions();
+        assert_eq!(app.session_indices().len(), 2);
+        app.search = "s2".into();
+        assert_eq!(app.session_indices().len(), 1);
+    }
+
+    #[test]
+    fn ai_workspace_switches_and_releases_hidden_targets() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        assert!(app.ai.targets.is_empty());
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        app.open_ai_for(&target);
+        assert_eq!(app.ai.selected_char_count(), 4);
+        app.ai.toggle_all_targets(true);
+        assert_eq!(app.ai.selected_char_count(), 16);
+        app.ai.select_target(0, false);
+        assert_eq!(app.ai.selected_char_count(), 12);
+        app.begin_edit(target, "eski".into(), "User".into());
+        assert!(!app.ai.visible && app.ai.targets.is_empty());
+        assert!(app.editing.is_some());
+    }
+
+    #[test]
+    fn reading_workspace_hides_secondary_controls() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        for width in [800., 1200., 1600.] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 720.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::draw(&mut app, ui),
+            );
+            out.textures_delta.clear();
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(!labels.contains(&"Edit Text"));
+            assert!(!labels.contains(&"Append to end"));
+            assert!(labels.contains(&"Transfer"));
+            assert!(labels.contains(&"Messages"));
+        }
     }
 
     #[test]
@@ -1386,13 +1667,12 @@ mod tests {
         );
         app.editing.as_mut().unwrap().buffer = "asenkron yeni".into();
 
-        app.start_save(54321);
-
         let ctx = egui::Context::default();
+        app.start_save(54321, ctx.clone());
         let started = std::time::Instant::now();
         while app.pending_save.is_some() && started.elapsed() < std::time::Duration::from_secs(3) {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            app.poll_save(&ctx);
+            app.poll_save();
         }
         assert!(app.pending_save.is_none(), "async save tamamlanmadı");
         assert!(app.editing.is_none());

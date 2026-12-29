@@ -7,6 +7,7 @@ mod db;
 mod model;
 #[cfg(test)]
 mod test_support;
+mod theme;
 mod transfer;
 mod ui;
 
@@ -39,7 +40,7 @@ fn default_db_path() -> PathBuf {
 
 fn main() -> eframe::Result {
     let db_path = default_db_path();
-    let app = if !db_path.is_file() {
+    let mut app = if !db_path.is_file() {
         EditorApp::with_error(
             db_path.clone(),
             format!("Database file not found: {}", db_path.display()),
@@ -54,14 +55,23 @@ fn main() -> eframe::Result {
         }
     };
 
+    let icon = std::sync::Arc::new(
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+            .expect("valid app icon"),
+    );
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        // Flat UI surfaces do not need per-fragment gradient dithering.
+        dithering: false,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Preferred,
+            vsync: true,
+            ..Default::default()
+        },
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
-                    .expect("valid app icon"),
-            ),
+            .with_icon(icon.clone()),
         ..Default::default()
     };
 
@@ -69,7 +79,27 @@ fn main() -> eframe::Result {
         "OpenCode Session Editor",
         options,
         Box::new(move |cc| {
+            use eframe::glow::{self, HasContext};
+            if let Some(gl) = &cc.gl {
+                // SAFETY: eframe makes this context current for the creation callback.
+                let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+                app.renderer = format!("OpenGL · {renderer}");
+                if std::env::args_os().any(|arg| arg == "--graphics-info") {
+                    println!("{}", app.renderer);
+                    cc.egui_ctx
+                        .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                }
+            }
             ui::apply_theme(&cc.egui_ctx);
+            let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            app.icon = Some(cc.egui_ctx.load_texture(
+                "app-icon",
+                image,
+                eframe::egui::TextureOptions::LINEAR,
+            ));
             Ok(Box::new(app))
         }),
     )

@@ -1,6 +1,7 @@
 use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
     })?;
 
     let mut messages = Vec::new();
+    let mut session_parts = None;
     for row in rows {
         let Ok((id, mtype, seq, time_created, created, text, summary, outcome, valid)) = row else {
             continue;
@@ -93,7 +95,16 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
                 editable: false,
                 text: format!("status: {outcome}"),
             }],
-            "assistant" => load_parts(conn, &id)?,
+            "assistant" => {
+                // The message cursor keeps both reads on the same SQLite snapshot.
+                if session_parts.is_none() {
+                    session_parts = Some(load_parts(conn, session_id)?);
+                }
+                session_parts
+                    .as_mut()
+                    .and_then(|map| map.remove(&id))
+                    .unwrap_or_default()
+            }
             _ => continue,
         };
         if parts.is_empty() {
@@ -110,16 +121,21 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
     Ok(messages)
 }
 
-fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartItem>> {
+fn load_parts(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<HashMap<String, Vec<PartItem>>> {
     let mut stmt = conn.prepare(
         "SELECT ordinal, type, \
          CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.text') AS TEXT), '') END, \
          CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.name') AS TEXT), '') END, \
          CASE WHEN json_valid(data) = 1 THEN COALESCE(CAST(json_extract(data, '$.state.status') AS TEXT), '') END, \
-         json_valid(data) \
-         FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC",
+         json_valid(data), message_id \
+         FROM session_part WHERE session_id = ?1 AND message_id IN \
+         (SELECT id FROM session_message WHERE session_id = ?1 AND type = 'assistant') \
+         ORDER BY message_id, ordinal",
     )?;
-    let rows = stmt.query_map(params![message_id], |row| {
+    let rows = stmt.query_map(params![session_id], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -127,12 +143,13 @@ fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartI
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<String>>(4)?,
             row.get::<_, Option<i64>>(5)?,
+            row.get::<_, String>(6)?,
         ))
     })?;
 
-    let mut parts = Vec::new();
+    let mut parts = HashMap::<String, Vec<PartItem>>::new();
     for row in rows {
-        let Ok((ordinal, ptype, text, name, status, valid)) = row else {
+        let Ok((ordinal, ptype, text, name, status, valid, id)) = row else {
             continue;
         };
         if valid != Some(1) {
@@ -156,7 +173,7 @@ fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartI
             }
             other => (other.to_string(), false, text),
         };
-        parts.push(PartItem {
+        parts.entry(id).or_default().push(PartItem {
             ordinal,
             kind,
             editable,
@@ -178,16 +195,17 @@ pub(crate) fn fold_turkish(text: &str) -> String {
     out
 }
 
-pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&'a SessionSummary> {
+pub fn filter_sessions(sessions: &[SessionSummary], query: &str) -> Vec<usize> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return sessions.iter().collect();
+        return (0..sessions.len()).collect();
     }
     let q_turkish = fold_turkish(trimmed);
     let q_plain = trimmed.to_lowercase();
     sessions
         .iter()
-        .filter(|s| {
+        .enumerate()
+        .filter(|(_, s)| {
             fold_turkish(&s.title).contains(&q_turkish)
                 || fold_turkish(&s.directory).contains(&q_turkish)
                 || fold_turkish(&s.id).contains(&q_turkish)
@@ -195,6 +213,7 @@ pub fn filter_sessions<'a>(sessions: &'a [SessionSummary], query: &str) -> Vec<&
                 || s.directory.to_lowercase().contains(&q_plain)
                 || s.id.to_lowercase().contains(&q_plain)
         })
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -634,6 +653,32 @@ mod tests {
     }
 
     #[test]
+    fn session_load_batch() {
+        let f = fixture();
+        let c = &f.conn;
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..1000 {
+            let id = format!("a{i}");
+            add_message(c, &id, "s", "assistant", i, "{}");
+            add_part(c, &id, "s", 1, "text", r#"{"text":"reply"}"#);
+            add_part(c, &id, "s", 0, "reasoning", r#"{"text":"thought"}"#);
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let mut samples = vec![];
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let messages = load_messages(c, "s").unwrap();
+            samples.push(start.elapsed());
+            assert_eq!(messages.len(), 1000);
+            assert_eq!(messages[999].parts[0].text, "thought");
+        }
+        samples.sort();
+        eprintln!("1000 messages, 2000 parts: median {:?}", samples[3]);
+        add_part(c, "a0", "other", 2, "text", r#"{"text":"unrelated"}"#);
+        assert_eq!(load_messages(c, "s").unwrap()[0].parts.len(), 2);
+    }
+
+    #[test]
     fn lists_sessions_newest_first() {
         let f = fixture();
         add_session(&f.conn, "s1", "Bir", "C:/a", 100);
@@ -675,7 +720,7 @@ mod tests {
         let ids = |q: &str| -> Vec<String> {
             filter_sessions(&sessions, q)
                 .into_iter()
-                .map(|s| s.id.clone())
+                .map(|i| sessions[i].id.clone())
                 .collect()
         };
 
@@ -704,7 +749,7 @@ mod tests {
         let ids = |q: &str| -> Vec<String> {
             filter_sessions(&sessions, q)
                 .into_iter()
-                .map(|s| s.id.clone())
+                .map(|i| sessions[i].id.clone())
                 .collect()
         };
 

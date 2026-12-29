@@ -39,7 +39,7 @@ cargo run --release
 
 Ready-to-run executable: `target\release\opencode-editor.exe`.
 
-**Portable version (no installation required):** `dist\opencode-editor-portable-1.7.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-1.7.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
+**Portable version (no installation required):** `dist\opencode-editor-portable-1.7.1\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-1.7.1.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
 
 To try another database file:
 
@@ -102,7 +102,7 @@ Important notes:
 
 ## Rendering and performance
 
-**About → Graphics** reports the active OpenGL renderer. Glow prefers hardware acceleration with vertical sync. The operating system selects the adapter. The editor uses the GPU for drawing; SQLite, search and UI layout run on the CPU. Model inference runs through the selected provider.
+**About → Graphics** reports the active DirectX 12 renderer. The operating system selects the GPU, including high-performance GPUs such as NVIDIA RTX. The editor uses the GPU for drawing; SQLite, search and UI layout run on the CPU. Model inference runs through the selected provider. DirectX 12 avoids the first-frame OpenGL stall observed on some Windows hybrid-GPU systems.
 
 Opening a session from the list uses a background reader. Rapid clicks coalesce, and stale reads are discarded. The reader loads messages and assistant parts in at most two queries. Session and message filters and assistant groups are cached. Only visible AI selection rows build previews, and the editor releases the selection list when the panel closes. Queued jobs keep their own snapshots.
 

@@ -60,12 +60,14 @@ fn main() -> eframe::Result {
             .expect("valid app icon"),
     );
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
-        // Flat UI surfaces do not need per-fragment gradient dithering.
+        renderer: eframe::Renderer::Wgpu,
         dithering: false,
-        glow_options: eframe::egui_glow::GlowConfiguration {
-            hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Preferred,
-            vsync: true,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew({
+                let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+                setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+                setup
+            }),
             ..Default::default()
         },
         viewport: eframe::egui::ViewportBuilder::default()
@@ -79,11 +81,9 @@ fn main() -> eframe::Result {
         "OpenCode Session Editor",
         options,
         Box::new(move |cc| {
-            use eframe::glow::{self, HasContext};
-            if let Some(gl) = &cc.gl {
-                // SAFETY: eframe makes this context current for the creation callback.
-                let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-                app.renderer = format!("OpenGL · {renderer}");
+            if let Some(render_state) = &cc.wgpu_render_state {
+                let gpu = &render_state.adapter.get_info();
+                app.renderer = format!("{:?} · {}", gpu.backend, gpu.name);
                 if std::env::args_os().any(|arg| arg == "--graphics-info") {
                     println!("{}", app.renderer);
                     cc.egui_ctx

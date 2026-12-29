@@ -91,22 +91,55 @@ pub fn export_session_json(conn: &Connection, session_id: &str) -> Result<Value,
         )
         .optional()
         .map_err(|e| friendly_error(&e))?
-        .ok_or_else(|| "Oturum bulunamadı.".to_string())?;
+        .ok_or_else(|| "Session not found.".to_string())?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, type, data FROM session_message WHERE session_id = ?1 \
-             ORDER BY seq ASC, time_created ASC, id ASC",
-        )
-        .map_err(|e| friendly_error(&e))?;
+    let messages = export_messages(conn, session_id, None)?;
+    Ok(json!({"info": info, "messages": messages}))
+}
+
+pub const TAIL_FORMAT: &str = "opencode-tail-v1";
+
+pub fn export_tail_json(
+    conn: &Connection,
+    session_id: &str,
+    count: usize,
+) -> Result<Value, String> {
+    if count == 0 {
+        return Err("Select at least one message.".into());
+    }
+    let messages = export_messages(conn, session_id, Some(count))?;
+    if messages.is_empty() {
+        return Err("There are no chat messages to export.".into());
+    }
+    Ok(json!({"format":TAIL_FORMAT,"messages":messages}))
+}
+
+fn export_messages(
+    conn: &Connection,
+    session_id: &str,
+    count: Option<usize>,
+) -> Result<Vec<Value>, String> {
+    let sql = if count.is_some() {
+        "SELECT id,type,data FROM session_message WHERE session_id=?1 AND type IN ('user','assistant')
+         ORDER BY seq DESC,time_created DESC,id DESC LIMIT ?2"
+    } else {
+        "SELECT id,type,data FROM session_message WHERE session_id=?1 ORDER BY seq,time_created,id LIMIT ?2"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| friendly_error(&e))?;
     let rows = stmt
-        .query_map(params![session_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
+        .query_map(
+            params![
+                session_id,
+                count.map_or(-1, |n| n.min(i64::MAX as usize) as i64)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
         .map_err(|e| friendly_error(&e))?;
 
     let mut messages = Vec::new();
@@ -124,12 +157,21 @@ pub fn export_session_json(conn: &Connection, session_id: &str) -> Result<Value,
             let parts = load_part_values(conn, &id)?;
             obj.insert("content".to_string(), Value::Array(parts));
         }
-        obj.insert("id".to_string(), Value::String(id));
+        if count.is_some() {
+            for key in ["id", "sessionID", "messageID", "parentID"] {
+                obj.remove(key);
+            }
+        } else {
+            obj.insert("id".to_string(), Value::String(id));
+        }
         obj.insert("type".to_string(), Value::String(mtype));
         messages.push(data);
     }
 
-    Ok(json!({"info": info, "messages": messages}))
+    if count.is_some() {
+        messages.reverse();
+    }
+    Ok(messages)
 }
 
 fn load_part_values(conn: &Connection, message_id: &str) -> Result<Vec<Value>, String> {
@@ -164,26 +206,26 @@ pub fn import_session_json(
         if inner.get("info").is_some() {
             inner
         } else {
-            return Err("Geçersiz oturum dosyası: info bulunamadı.".to_string());
+            return Err("Invalid session file: info not found.".to_string());
         }
     } else {
-        return Err("Geçersiz oturum dosyası: info bulunamadı.".to_string());
+        return Err("Invalid session file: info not found.".to_string());
     };
 
     let info = data
         .get("info")
         .and_then(Value::as_object)
-        .ok_or_else(|| "Geçersiz oturum dosyası: info nesnesi yok.".to_string())?;
+        .ok_or_else(|| "Invalid session file: info object is missing.".to_string())?;
     let messages = data
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or_else(|| "Geçersiz oturum dosyası: messages dizisi yok.".to_string())?;
+        .ok_or_else(|| "Invalid session file: messages array is missing.".to_string())?;
     for message in messages {
         let Some(obj) = message.as_object() else {
-            return Err("Geçersiz oturum dosyası: mesaj kaydı nesne değil.".to_string());
+            return Err("Invalid session file: message record is not an object.".to_string());
         };
         if obj.get("type").and_then(Value::as_str).is_none() {
-            return Err("Geçersiz oturum dosyası: mesaj türü yok.".to_string());
+            return Err("Invalid session file: message type is missing.".to_string());
         }
     }
 
@@ -203,7 +245,7 @@ pub fn import_session_json(
         .get("title")
         .and_then(Value::as_str)
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or("İçe aktarılan oturum")
+        .unwrap_or("Imported session")
         .to_string();
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -310,16 +352,208 @@ pub fn import_session_json(
     )
     .map_err(|e| friendly_error(&e))?;
 
-    let mut message_count = 0usize;
-    let mut seq = 1i64;
+    insert_messages(&tx, &session_id, messages, 0, now_ms)?;
+    tx.commit().map_err(|e| friendly_error(&e))?;
+    Ok(ImportResult {
+        session_id,
+        title,
+        message_count: messages.len(),
+    })
+}
+
+fn validated_tail(payload: &Value) -> Result<&[Value], String> {
+    if payload["format"] != TAIL_FORMAT {
+        return Err("Select a recent-messages file.".into());
+    }
+    let messages = payload["messages"]
+        .as_array()
+        .filter(|m| !m.is_empty())
+        .ok_or("Message list is empty or invalid.")?;
+    for msg in messages {
+        let valid = match msg["type"].as_str() {
+            Some("user") => msg["text"].is_string(),
+            Some("assistant") => msg["content"].as_array().is_some_and(|parts| {
+                parts.iter().all(|p| {
+                    p["type"].as_str().is_some_and(|kind| {
+                        !kind.is_empty()
+                            && (!matches!(kind, "reasoning" | "text") || p["text"].is_string())
+                    })
+                })
+            }),
+            _ => false,
+        };
+        if !valid {
+            return Err("Invalid chat message or message part.".into());
+        }
+    }
+    Ok(messages)
+}
+
+pub fn cut_tail_json(
+    conn: &Connection,
+    session_id: &str,
+    selected: &[crate::model::MessageItem],
+    path: &std::path::Path,
+    loaded_version: Option<i64>,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, Write};
+    let changed = "The session changed. Refresh and select the message again.";
+    let first = selected.first().ok_or(changed)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| friendly_error(&e))?;
+    let version: i64 = tx
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .map_err(|e| friendly_error(&e))?;
+    if Some(version) != loaded_version {
+        return Err("The database changed. Refresh and select the message again.".into());
+    }
+    let current = crate::db::load_messages(&tx, session_id).map_err(|e| friendly_error(&e))?;
+    if !current.ends_with(selected) {
+        return Err(changed.into());
+    }
+    // Use the card's actual boundary, including rows the display skipped as malformed.
+    let ids: Vec<_> = selected
+        .iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+        .map(|m| m.id.as_str())
+        .collect();
+    let mut stmt = tx.prepare(
+        "SELECT id, (SELECT COUNT(*) FROM session_part WHERE message_id=m.id),
+         EXISTS(SELECT 1 FROM session_part p WHERE p.message_id=m.id AND
+           (p.session_id<>m.session_id OR CASE WHEN json_valid(p.data)
+             THEN json_extract(p.data,'$.type') IS NOT p.type ELSE 1 END))
+         FROM session_message m WHERE session_id=?1 AND type IN ('user','assistant')
+         AND (seq,time_created,id) >= (SELECT seq,time_created,id FROM session_message WHERE session_id=?1 AND id=?2)
+         ORDER BY seq,time_created,id"
+    ).map_err(|e|friendly_error(&e))?;
+    let rows = stmt
+        .query_map(params![session_id, first.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
+        })
+        .map_err(|e| friendly_error(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| friendly_error(&e))?;
+    drop(stmt);
+    if !rows.iter().map(|r| r.0.as_str()).eq(ids.iter().copied()) {
+        return Err(changed.into());
+    }
+    let payload = export_tail_json(&tx, session_id, ids.len())?;
+    let messages = validated_tail(&payload)?;
+    if messages.len() != ids.len()
+        || messages.iter().zip(&rows).any(|(m, (_, n, invalid))| {
+            let parts = if m["type"] == "assistant" {
+                m["content"].as_array().map_or(0, Vec::len)
+            } else {
+                0
+            };
+            *invalid || parts as i64 != *n
+        })
+    {
+        return Err("Missing or corrupt message content. Deletion was cancelled.".into());
+    }
+    // Never truncate an existing file (including the database or an earlier export).
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Choose a new file name: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    let mut check = Vec::new();
+    file.write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| file.rewind())
+        .and_then(|_| file.read_to_end(&mut check))
+        .map_err(|e| format!("Could not verify the file: {e}"))?;
+    if check != bytes {
+        return Err("Could not verify the file.".into());
+    }
+    for id in ids {
+        tx.execute(
+            "DELETE FROM session_part WHERE session_id=?1 AND message_id=?2",
+            params![session_id, id],
+        )
+        .map_err(|e| friendly_error(&e))?;
+        if tx
+            .execute(
+                "DELETE FROM session_message WHERE session_id=?1 AND id=?2",
+                params![session_id, id],
+            )
+            .map_err(|e| friendly_error(&e))?
+            != 1
+        {
+            return Err(changed.into());
+        }
+    }
+    tx.execute(
+        "UPDATE session_v2 SET time_updated=MAX(time_updated,?1) WHERE id=?2",
+        params![chrono::Utc::now().timestamp_millis(), session_id],
+    )
+    .map_err(|e| friendly_error(&e))?;
+    tx.commit().map_err(|e| friendly_error(&e))
+}
+
+pub fn append_tail_json(
+    conn: &Connection,
+    session_id: &str,
+    payload: &Value,
+    now_ms: i64,
+) -> Result<ImportResult, String> {
+    let messages = validated_tail(payload)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| friendly_error(&e))?;
+    let title: String = tx
+        .query_row(
+            "SELECT COALESCE(title,'') FROM session_v2 WHERE id=?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| friendly_error(&e))?
+        .ok_or("Target session not found.")?;
+    let last: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM session_message WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| friendly_error(&e))?;
+    insert_messages(&tx, session_id, messages, last, now_ms)?;
+    tx.execute(
+        "UPDATE session_v2 SET time_updated=MAX(time_updated,?1) WHERE id=?2",
+        params![now_ms, session_id],
+    )
+    .map_err(|e| friendly_error(&e))?;
+    tx.commit().map_err(|e| friendly_error(&e))?;
+    Ok(ImportResult {
+        session_id: session_id.into(),
+        title,
+        message_count: messages.len(),
+    })
+}
+
+fn insert_messages(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    messages: &[Value],
+    mut seq: i64,
+    now_ms: i64,
+) -> Result<(), String> {
     for message in messages {
+        seq = seq
+            .checked_add(1)
+            .ok_or("Message sequence limit exceeded.")?;
         let obj = message
             .as_object()
-            .ok_or_else(|| "Geçersiz oturum dosyası: mesaj kaydı nesne değil.".to_string())?;
+            .ok_or_else(|| "Invalid session file: message record is not an object.".to_string())?;
         let mtype = obj
             .get("type")
             .and_then(Value::as_str)
-            .ok_or_else(|| "Geçersiz oturum dosyası: mesaj türü yok.".to_string())?
+            .ok_or_else(|| "Invalid session file: message type is missing.".to_string())?
             .to_string();
         let mut data_map = obj.clone();
         data_map.remove("id");
@@ -333,7 +567,7 @@ pub fn import_session_json(
             data_map.insert("content".to_string(), Value::Array(Vec::new()));
         }
         let message_created = map_i64(&data_map, &["time", "created"]).unwrap_or(now_ms);
-        let message_id = generate_id(&tx, "session_message", "msg_")?;
+        let message_id = generate_id(tx, "session_message", "msg_")?;
         let data_str = Value::Object(data_map).to_string();
         tx.execute(
             "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, \
@@ -391,16 +625,8 @@ pub fn import_session_json(
                 }
             }
         }
-        seq += 1;
-        message_count += 1;
     }
-
-    tx.commit().map_err(|e| friendly_error(&e))?;
-    Ok(ImportResult {
-        session_id,
-        title,
-        message_count,
-    })
+    Ok(())
 }
 
 fn map_i64(map: &Map<String, Value>, path: &[&str]) -> Option<i64> {
@@ -426,7 +652,7 @@ fn generate_id(conn: &Connection, table: &str, prefix: &str) -> Result<String, S
             return Ok(id);
         }
     }
-    Err("Yeni kayıt kimliği üretilemedi.".to_string())
+    Err("Could not generate a new record ID.".to_string())
 }
 
 fn random_state() -> u64 {
@@ -541,6 +767,27 @@ mod tests {
     }
 
     #[test]
+    fn tail_counts_chat_only_and_rolls_back_invalid_input() {
+        let f = full_fixture();
+        seed_session(&f.conn);
+        let c = &f.conn;
+        assert!(export_tail_json(c, "s1", 0).is_err());
+        let mut p = export_tail_json(c, "s1", 500).unwrap();
+        assert_eq!(p["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(p["messages"][0]["type"], "user");
+        assert_eq!(p["messages"][1]["content"][2]["id"], "call_1");
+        add_session(c, "s2", "p1", "Hedef", "C:/x", 1000);
+        append_tail_json(c, "s2", &p, 3000).unwrap();
+        let msgs = load_messages(c, "s2").unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].parts[0].text, "Merhaba dünya");
+        assert_eq!(msgs[1].parts.len(), 3);
+        p["messages"][1]["content"][1] = Value::Null;
+        assert!(append_tail_json(c, "s2", &p, 4000).is_err());
+        assert_eq!(load_messages(c, "s2").unwrap(), msgs);
+    }
+
+    #[test]
     fn export_builds_opencode_transfer_shape() {
         let f = full_fixture();
         seed_session(&f.conn);
@@ -629,7 +876,7 @@ mod tests {
         assert_eq!(messages[1].parts[2].kind, "tool");
         assert!(!messages[1].parts[2].editable);
         assert_eq!(messages[2].role, "idle");
-        assert_eq!(messages[2].parts[0].text, "durum: succeeded");
+        assert_eq!(messages[2].parts[0].text, "status: succeeded");
 
         let original = load_messages(&f.conn, "s1").unwrap();
         assert_eq!(original[0].parts[0].text, "Merhaba dünya");

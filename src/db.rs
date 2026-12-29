@@ -66,7 +66,7 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
         let created_ms = created.unwrap_or(time_created);
         let text = text.unwrap_or_default();
         let summary = summary.unwrap_or_default();
-        let outcome = outcome.unwrap_or_else(|| "bilinmiyor".to_string());
+        let outcome = outcome.unwrap_or_else(|| "unknown".to_string());
 
         let parts = match mtype.as_str() {
             "user" => vec![PartItem {
@@ -91,7 +91,7 @@ pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Ve
                 ordinal: -1,
                 kind: "idle".into(),
                 editable: false,
-                text: format!("durum: {outcome}"),
+                text: format!("status: {outcome}"),
             }],
             "assistant" => load_parts(conn, &id)?,
             _ => continue,
@@ -145,12 +145,12 @@ fn load_parts(conn: &Connection, message_id: &str) -> rusqlite::Result<Vec<PartI
             "tool" => {
                 let name = name
                     .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "araç".to_string());
+                    .unwrap_or_else(|| "tool".to_string());
                 let status = status.unwrap_or_default();
                 let text = if status.trim().is_empty() {
-                    format!("araç: {name}")
+                    format!("tool: {name}")
                 } else {
-                    format!("araç: {name} ({status})")
+                    format!("tool: {name} ({status})")
                 };
                 ("tool".to_string(), false, text)
             }
@@ -260,43 +260,44 @@ pub fn unique_backup_path(
 pub fn friendly_error(err: &rusqlite::Error) -> String {
     match err {
         rusqlite::Error::InvalidPath(path) => {
-            format!("Veritabanı dosyası bulunamadı: {}", path.display())
+            format!("Database file not found: {}", path.display())
         }
         rusqlite::Error::InvalidQuery => {
-            "Bu kayıt düzenlenemez (salt okunur veya tür uyumsuz).".to_string()
+            "This record cannot be edited (read-only or incompatible type).".to_string()
         }
         rusqlite::Error::QueryReturnedNoRows => {
-            "Kayıt bulunamadı (silinmiş veya değişmiş olabilir).".to_string()
+            "Record not found (it may have been deleted or changed).".to_string()
         }
         rusqlite::Error::SqliteFailure(e, message) => {
             let raw = message.as_deref().unwrap_or("");
             if raw.contains("no such table") || raw.contains("no such column") {
-                return "Veritabanı şeması beklenenden farklı (gerekli tablo/sütun yok)."
+                return "Database schema differs from the expected one (required table/column is missing)."
                     .to_string();
             }
             match e.code {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
-                    "Veritabanı şu an meşgul; OpenCode yazıyorsa kısa süre sonra tekrar deneyin."
-                        .to_string()
+                    "The database is busy; if OpenCode is writing, try again shortly.".to_string()
                 }
                 rusqlite::ErrorCode::ReadOnly => {
-                    "Veritabanı salt okunur; yazma izni yok.".to_string()
+                    "The database is read-only; write permission is missing.".to_string()
                 }
                 rusqlite::ErrorCode::DatabaseCorrupt => {
-                    "Veritabanı veya kayıt verisi bozuk (JSON okunamadı).".to_string()
+                    "Database or record data is corrupt (JSON could not be read).".to_string()
                 }
-                rusqlite::ErrorCode::CannotOpen => "Veritabanı açılamadı.".to_string(),
+                rusqlite::ErrorCode::CannotOpen => "Could not open the database.".to_string(),
                 rusqlite::ErrorCode::PermissionDenied => {
-                    "Veritabanına erişim izni yok.".to_string()
+                    "Access to the database is denied.".to_string()
                 }
-                rusqlite::ErrorCode::DiskFull => "Disk dolu; kayıt yapılamadı.".to_string(),
+                rusqlite::ErrorCode::DiskFull => {
+                    "The disk is full; the change could not be saved.".to_string()
+                }
                 rusqlite::ErrorCode::SystemIoFailure => {
-                    "Dosya yazılamadı (geri alma kaydı veya disk hatası).".to_string()
+                    "Could not write file (undo record or disk error).".to_string()
                 }
-                _ => "Beklenmeyen veritabanı hatası.".to_string(),
+                _ => "Unexpected database error.".to_string(),
             }
         }
-        _ => "Beklenmeyen veritabanı hatası.".to_string(),
+        _ => "Unexpected database error.".to_string(),
     }
 }
 
@@ -338,6 +339,17 @@ fn update_text_impl(
     undo_log: Option<&Path>,
 ) -> rusqlite::Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    update_text_in_tx(&tx, target, new_text, now_ms, undo_log)?;
+    tx.commit()
+}
+
+pub(crate) fn update_text_in_tx(
+    tx: &Transaction<'_>,
+    target: &TextTarget,
+    new_text: &str,
+    now_ms: i64,
+    undo_log: Option<&Path>,
+) -> rusqlite::Result<()> {
     match target {
         TextTarget::UserMessage { message_id } => {
             let (mtype, raw): (String, String) = tx.query_row(
@@ -436,7 +448,7 @@ fn update_text_impl(
             }
         }
     }
-    tx.commit()
+    Ok(())
 }
 
 fn corrupt_json_error() -> rusqlite::Error {
@@ -814,7 +826,7 @@ mod tests {
         assert_eq!(messages[0].parts[0].text, "sistem notu");
         assert_eq!(messages[1].parts[0].text, "özet metni");
         assert_eq!(messages[2].parts[0].kind, "idle");
-        assert_eq!(messages[2].parts[0].text, "durum: succeeded");
+        assert_eq!(messages[2].parts[0].text, "status: succeeded");
         assert_eq!(messages[3].parts[0].text, "sentetik not");
         assert!(!messages[0].parts[0].editable);
         assert!(messages[1].parts[0].editable);
@@ -934,8 +946,8 @@ mod tests {
         let err = update_text(&f.conn, &target, "yeni", 1).unwrap_err();
         let message = friendly_error(&err);
 
-        assert!(message.contains("bozuk"), "message: {message}");
-        assert!(!message.contains("düzenlenemez"), "message: {message}");
+        assert!(message.contains("corrupt"), "message: {message}");
+        assert!(!message.contains("cannot be edited"), "message: {message}");
     }
 
     #[test]
@@ -953,9 +965,9 @@ mod tests {
             Some("no such table: session_v2".into()),
         );
 
-        assert!(friendly_error(&read_only).contains("salt okunur"));
-        assert!(friendly_error(&busy).contains("meşgul"));
-        assert!(friendly_error(&schema).contains("şeması"));
+        assert!(friendly_error(&read_only).contains("read-only"));
+        assert!(friendly_error(&busy).contains("busy"));
+        assert!(friendly_error(&schema).contains("schema"));
         assert!(!friendly_error(&schema).contains("no such table"));
     }
 

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
+mod ai_ui;
 mod app;
 mod db;
 mod model;
@@ -40,14 +42,14 @@ fn main() -> eframe::Result {
     let app = if !db_path.is_file() {
         EditorApp::with_error(
             db_path.clone(),
-            format!("Veritabanı dosyası bulunamadı: {}", db_path.display()),
+            format!("Database file not found: {}", db_path.display()),
         )
     } else {
         match db::open_db(&db_path) {
             Ok(conn) => EditorApp::new(conn, db_path.clone()),
             Err(e) => EditorApp::with_error(
                 db_path.clone(),
-                format!("Veritabanı açılamadı: {}", db::friendly_error(&e)),
+                format!("Could not open the database: {}", db::friendly_error(&e)),
             ),
         }
     };
@@ -55,13 +57,20 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([800.0, 500.0]),
+            .with_min_inner_size([800.0, 500.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("valid app icon"),
+            ),
         ..Default::default()
     };
 
     eframe::run_native(
         "OpenCode Session Editor",
         options,
-        Box::new(move |_cc| Ok(Box::new(app))),
+        Box::new(move |cc| {
+            ui::apply_theme(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
 }

@@ -3,21 +3,20 @@ use crate::db::filter_sessions;
 use crate::model::{MessageItem, TextTarget};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
-const BG_APP: Color32 = Color32::from_rgb(235, 241, 247);
-const BG_SESSIONS: Color32 = Color32::from_rgb(223, 236, 247);
+const BG_APP: Color32 = Color32::from_rgb(244, 246, 251);
+const BG_SESSIONS: Color32 = Color32::from_rgb(251, 252, 255);
 const BG_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 const BG_SOFT: Color32 = Color32::from_rgb(246, 249, 252);
-const BG_USER_CARD: Color32 = Color32::from_rgb(233, 243, 252);
+const BG_USER_CARD: Color32 = Color32::from_rgb(235, 240, 255);
 const BG_ASSISTANT_CARD: Color32 = Color32::from_rgb(255, 255, 255);
 const BG_OTHER_CARD: Color32 = Color32::from_rgb(246, 244, 238);
 const BORDER: Color32 = Color32::from_rgb(204, 216, 228);
 const BORDER_SOFT: Color32 = Color32::from_rgb(223, 231, 239);
 const TEXT_MAIN: Color32 = Color32::from_rgb(28, 43, 58);
 const TEXT_MUTED: Color32 = Color32::from_rgb(100, 120, 139);
-const ACCENT: Color32 = Color32::from_rgb(54, 141, 161);
-const ACCENT_DARK: Color32 = Color32::from_rgb(30, 66, 82);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(208, 232, 241);
-const PURPLE_BG: Color32 = Color32::from_rgb(238, 232, 250);
+const ACCENT: Color32 = Color32::from_rgb(88, 102, 218);
+const ACCENT_DARK: Color32 = Color32::from_rgb(61, 73, 181);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(226, 232, 255);
 const PURPLE_TEXT: Color32 = Color32::from_rgb(100, 76, 158);
 const GREEN: Color32 = Color32::from_rgb(42, 135, 84);
 const GREEN_BG: Color32 = Color32::from_rgb(231, 245, 236);
@@ -28,8 +27,8 @@ const AMBER_BG: Color32 = Color32::from_rgb(253, 244, 226);
 
 pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    apply_theme(&ctx);
     app.poll_save(&ctx);
+    app.poll_ai(&ctx);
 
     if app.conn.is_none() {
         egui::CentralPanel::default()
@@ -53,13 +52,13 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                             RichText::new(
                                 app.startup_error
                                     .as_deref()
-                                    .unwrap_or("Veritabanı açılamadı."),
+                                    .unwrap_or("Could not open the database."),
                             )
                             .color(RED),
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(format!("Veritabanı: {}", app.db_path.display()))
+                            RichText::new(format!("Database: {}", app.db_path.display()))
                                 .small()
                                 .color(TEXT_MUTED),
                         );
@@ -73,6 +72,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut about_clicked = false;
     let mut export_clicked = false;
     let mut import_clicked = false;
+    let mut tail_export = false;
+    let mut append = false;
 
     egui::Panel::top("topbar")
         .frame(
@@ -83,9 +84,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                chip(ui, "OC", BG_WHITE, ACCENT_DARK, ACCENT_DARK);
                 ui.label(
                     RichText::new("OpenCode Session Editor")
-                        .size(24.0)
+                        .size(20.0)
                         .strong()
                         .color(TEXT_MAIN),
                 );
@@ -95,10 +97,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if secondary_button(ui, "Hakkında", true) {
+                    if secondary_button(ui, "About", true) {
                         about_clicked = true;
                     }
-                    if secondary_button(ui, "Yenile", true) {
+                    if secondary_button(ui, "Refresh", true) {
                         refresh_clicked = true;
                     }
                     let (label, fg, bg) = status_summary(app);
@@ -123,41 +125,6 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         });
                 });
             });
-            ui.add_space(8.0);
-
-            Frame::NONE
-                .fill(BG_SOFT)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(10)
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Veritabanı").size(11.0).color(TEXT_MUTED));
-                    ui.add_space(2.0);
-                    let path_width = ui.available_width();
-                    Frame::NONE
-                        .fill(BG_WHITE)
-                        .stroke(Stroke::new(1.0, BORDER_SOFT))
-                        .corner_radius(7)
-                        .inner_margin(Margin::symmetric(9, 6))
-                        .show(ui, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2((path_width - 20.0).max(120.0), 18.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(app.db_path.display().to_string())
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(TEXT_MAIN),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        });
-                });
 
             if !app.status.is_empty() {
                 ui.add_space(4.0);
@@ -185,13 +152,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .stroke(Stroke::new(1.0, BORDER_SOFT)),
         )
         .show(ui, |ui| {
-            let filtered: Vec<_> = filter_sessions(&app.sessions, &app.search)
-                .into_iter()
-                .cloned()
-                .collect();
+            let filtered = filter_sessions(&app.sessions, &app.search);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Oturumlar")
+                    RichText::new("Sessions")
                         .size(15.0)
                         .strong()
                         .color(TEXT_MAIN),
@@ -202,44 +166,58 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .color(TEXT_MUTED),
                 );
             });
-            rounded_singleline(ui, &mut app.search, "Başlık · ID ara");
-            ui.add_space(5.0);
+            let can_export = app.selected_session.is_some() && !saving;
             ui.horizontal(|ui| {
-                let can_export = app.selected_session.is_some() && !saving;
-                if secondary_button(ui, "Dışa Aktar...", can_export) {
+                if secondary_button(ui, "Export", can_export) {
                     export_clicked = true;
                 }
-                if secondary_button(ui, "İçe Aktar...", !saving) {
+                if secondary_button(ui, "Import", !saving) {
                     import_clicked = true;
                 }
             });
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Seçili oturumu JSON'a aktar / dosyadan yeni oturum ekle")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                )
-                .wrap(),
+            ui.label(
+                RichText::new("Message transfer")
+                    .size(12.)
+                    .strong()
+                    .color(ACCENT_DARK),
             );
-            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Last");
+                ui.add(egui::DragValue::new(&mut app.tail_count).range(1..=1_000_000));
+                if primary_button(ui, "Export messages", can_export) {
+                    tail_export = true;
+                }
+                if secondary_button(ui, "Append to end", can_export) {
+                    append = true;
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Append to end adds the messages in the file to the selected session.",
+                )
+                .size(11.)
+                .color(TEXT_MUTED),
+            );
+            ui.separator();
+            rounded_singleline(ui, &mut app.search, "Search title, directory, or ID");
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for session in &filtered {
+                .show_rows(ui, 62., filtered.len(), |ui, range| {
+                    for session in &filtered[range] {
                         let selected = app.selected_session.as_deref() == Some(session.id.as_str());
                         let title = if session.title.trim().is_empty() {
-                            "(başlıksız)"
+                            "(untitled)"
                         } else {
                             session.title.trim()
                         };
                         let card = Frame::NONE
                             .fill(if selected {
-                                BG_WHITE
+                                ACCENT_SOFT
                             } else {
                                 Color32::TRANSPARENT
                             })
                             .stroke(Stroke::new(
-                                if selected { 1.5 } else { 1.0 },
+                                1.0,
                                 if selected {
                                     ACCENT
                                 } else {
@@ -247,29 +225,24 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 },
                             ))
                             .corner_radius(8)
-                            .inner_margin(Margin::symmetric(10, 9))
+                            .inner_margin(Margin::symmetric(10, 7))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(title).size(13.5).strong().color(TEXT_MAIN),
                                     )
-                                    .wrap(),
-                                );
-                                ui.add_space(3.0);
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{title}\n{}\n{}",
+                                    session.directory, session.id
+                                ));
+                                ui.set_min_height(46.);
                                 ui.label(
                                     RichText::new(format_ms(session.updated_ms))
                                         .size(11.0)
                                         .color(TEXT_MUTED),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&session.id)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .truncate(),
                                 );
                             });
                         let response = ui.interact(
@@ -283,39 +256,55 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         if response.clicked() {
                             clicked_session = Some(session.id.clone());
                         }
-                        ui.add_space(6.0);
                     }
                 });
         });
     if let Some(id) = clicked_session {
         app.select_session(&id);
     }
-    if export_clicked {
+    if export_clicked || tail_export {
         if app.is_saving() {
-            app.set_error("Kaydetme sürüyor; lütfen bekleyin.");
+            app.set_error("Saving is in progress; please wait.");
         } else if app.has_unsaved_changes() {
             app.warn_unsaved();
         } else {
-            let default_name = app.default_export_name();
+            let default_name = if tail_export {
+                format!("last-{}-messages.json", app.tail_count)
+            } else {
+                app.default_export_name()
+            };
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("JSON dosyası", &["json"])
+                .add_filter("JSON file", &["json"])
                 .set_file_name(default_name)
                 .save_file()
             {
-                app.export_selected_to(&path);
+                if tail_export {
+                    app.export_to(&path, Some(app.tail_count));
+                } else {
+                    app.export_selected_to(&path);
+                }
             }
         }
     }
-    if import_clicked {
+    if import_clicked || append {
         if app.is_saving() {
-            app.set_error("Kaydetme sürüyor; lütfen bekleyin.");
+            app.set_error("Saving is in progress; please wait.");
         } else if app.has_unsaved_changes() {
             app.warn_unsaved();
         } else if let Some(path) = rfd::FileDialog::new()
-            .add_filter("JSON dosyası", &["json"])
+            .set_title(if append {
+                "Append messages to the selected session"
+            } else {
+                "Import as new session"
+            })
+            .add_filter("JSON file", &["json"])
             .pick_file()
         {
-            app.import_from_path(&path);
+            if append {
+                app.import_file(&path, true);
+            } else {
+                app.import_from_path(&path);
+            }
         }
     }
 
@@ -331,21 +320,23 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     egui::Panel::right("editor")
         .resizable(true)
-        .default_size(430.0)
-        .min_size(320.0)
+        .default_size(if app.ai.visible { 480.0 } else { 430.0 })
+        .min_size(360.0)
         .frame(
             Frame::NONE
                 .fill(BG_APP)
                 .inner_margin(Margin::symmetric(12, 12)),
         )
         .show(ui, |ui| {
+            if app.ai.visible {
+                let session = app.selected_session.clone();
+                crate::ai_ui::draw_panel(&mut app.ai, ui, &ctx, saving, session.as_deref());
+                return;
+            }
             let editing = app.editing.is_some();
             Frame::NONE
                 .fill(BG_WHITE)
-                .stroke(Stroke::new(
-                    1.5,
-                    if editing { ACCENT } else { BORDER },
-                ))
+                .stroke(Stroke::new(1.5, if editing { ACCENT } else { BORDER }))
                 .corner_radius(10)
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -353,7 +344,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.set_min_height((ui.available_height() - 4.0).max(200.0));
                     if !editing {
                         ui.label(
-                            RichText::new("Metin Düzenleme")
+                            RichText::new("Edit Text")
                                 .size(15.0)
                                 .strong()
                                 .color(TEXT_MAIN),
@@ -361,8 +352,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "Düzenlemek için ortadaki bir mesajın altındaki Düzenle düğmesine basın. \
-                                 Değişiklikler yalnızca Kaydet'e bastığınızda veritabanına yazılır.",
+                                "Click Edit below a message in the center pane to edit it. \
+                                 Changes are written to the database only when you click Save.",
                             )
                             .size(12.5)
                             .color(TEXT_MUTED),
@@ -371,7 +362,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
 
                     ui.label(
-                        RichText::new("Metin Düzenleme")
+                        RichText::new("Edit Text")
                             .size(15.0)
                             .strong()
                             .color(TEXT_MAIN),
@@ -432,8 +423,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Orijinal içerik, siz kaydedene kadar korunur. \
-                                         Kaydet'e bastığınızda metin veritabanına yazılır.",
+                                        "The original content is kept until you save. \
+                                         Clicking Save writes the text to the database.",
                                     )
                                     .size(11.5)
                                     .color(TEXT_MUTED),
@@ -471,36 +462,28 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.add_space(6.0);
 
                     if saving {
-                        ui.label(
-                            RichText::new("Kaydediliyor...")
-                                .size(12.0)
-                                .color(AMBER),
-                        );
+                        ui.label(RichText::new("Saving...").size(12.0).color(AMBER));
                     } else if dirty {
-                        ui.label(
-                            RichText::new("Kaydedilmemiş değişiklik var.")
-                                .size(12.0)
-                                .color(AMBER),
-                        );
+                        ui.label(RichText::new("Unsaved changes.").size(12.0).color(AMBER));
                     } else {
                         ui.label(
-                            RichText::new("Orijinal içeriği gösteriyorsunuz.")
+                            RichText::new("Showing the original content.")
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                         );
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, "Kaydet", dirty && !saving) {
+                        if primary_button(ui, "Save", dirty && !saving) {
                             save_clicked = true;
                         }
-                        if secondary_button(ui, "İptal", !saving) {
+                        if secondary_button(ui, "Cancel", !saving) {
                             cancel_clicked = true;
                         }
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Her kayıtta önce hafif geri alma kaydı alınır.")
+                        RichText::new("A lightweight undo record is written before each save.")
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -518,6 +501,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     let mut pending_edit: Option<(TextTarget, String, String)> = None;
+    let mut pending_ai: Option<TextTarget> = None;
+    let mut pending_cut = None;
     egui::CentralPanel::default()
         .frame(
             Frame::NONE
@@ -526,14 +511,15 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             if app.selected_session.is_none() {
-                centered_message(ui, "Soldan bir oturum seçin.");
+                centered_message(ui, "Select a session on the left.");
                 return;
             }
-            let visible_count = app.filtered_messages().len();
+            let filtered = app.filtered_indices();
+            let visible_count = filtered.len();
             let total_count = app.messages.len();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Mesajlar")
+                    RichText::new("Messages")
                         .size(15.0)
                         .strong()
                         .color(TEXT_MAIN),
@@ -553,7 +539,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     .show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut app.message_search)
-                                .hint_text("Metin · ID ara")
+                                .hint_text("Search text or ID")
                                 .desired_width(width - 18.0)
                                 .frame(Frame::NONE),
                         );
@@ -561,40 +547,128 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
             ui.add_space(6.0);
             if total_count == 0 {
-                centered_message(ui, "Bu oturumda gösterilecek mesaj yok.");
+                centered_message(ui, "No messages to show in this session.");
                 return;
             }
-            let filtered = app.filtered_messages();
             if filtered.is_empty() {
-                centered_message(ui, "Aramayla eşleşen mesaj yok.");
+                centered_message(ui, "No messages match your search.");
                 return;
             }
             let scroll_to_bottom = app.pending_scroll_to_bottom;
+            app.heights.resize(total_count, 180.);
             egui::ScrollArea::vertical()
                 .id_salt(("messages", app.message_scroll_generation))
                 .stick_to_bottom(true)
+                .animated(false)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for msg in filtered {
-                        draw_message_card(ui, app, msg, &mut pending_edit);
+                .show_viewport(ui, |ui, view| {
+                    // Measure only nearby cards. Reserve the last known height for the rest.
+                    let mut y = 0.;
+                    let mut skipped = 0.;
+                    let mut correction = 0.;
+                    let groups: Vec<_> = filtered
+                        .chunk_by(|&a, &b| {
+                            b == a + 1
+                                && app.messages[a].role == "assistant"
+                                && app.messages[b].role == "assistant"
+                        })
+                        .collect();
+                    let tail_start = groups
+                        .len()
+                        .saturating_sub((view.height() / 70.).ceil() as usize + 6);
+                    for (row, group) in groups.into_iter().enumerate() {
+                        let i = group[0];
+                        let height = app.heights[i];
+                        let outside = if scroll_to_bottom {
+                            row < tail_start
+                        } else {
+                            y + height < view.min.y - 300. || y > view.max.y + 300.
+                        };
+                        if outside {
+                            skipped += height;
+                            y += height;
+                            continue;
+                        }
+                        ui.add_space(skipped);
+                        skipped = 0.;
+                        let start = ui.cursor().top();
+                        let msg = &app.messages[i];
+                        let bounds = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            egui::vec2(ui.available_width(), (height - 10.).max(0.)),
+                        );
+                        let hover = matches!(msg.role.as_str(), "user" | "assistant")
+                            && ui.rect_contains_pointer(bounds);
+                        if ui
+                            .push_id(&msg.id, |ui| {
+                                draw_message_card(
+                                    ui,
+                                    app,
+                                    &app.messages[i..i + group.len()],
+                                    &mut pending_edit,
+                                    &mut pending_ai,
+                                    hover,
+                                )
+                            })
+                            .inner
+                        {
+                            pending_cut = Some(i);
+                        }
                         ui.add_space(10.0);
+                        let measured = ui.cursor().top() - start;
+                        if y + height <= view.min.y && !scroll_to_bottom {
+                            correction += measured - height;
+                        }
+                        app.heights[i] = measured;
+                        y += measured;
                     }
+                    ui.add_space(skipped);
                     if scroll_to_bottom {
                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    } else if correction.abs() > 0.5 {
+                        ui.scroll_with_delta(egui::vec2(0., -correction));
+                        ui.ctx().request_discard("Anchor measured messages");
                     }
                 });
             if scroll_to_bottom {
+                ctx.request_discard("Open at measured bottom");
                 app.pending_scroll_to_bottom = false;
             }
         });
     if let Some((target, original, label)) = pending_edit {
         app.begin_edit(target, original, label);
+        ctx.request_repaint();
+    }
+    if let Some(target) = pending_ai {
+        app.open_ai_for(&target);
+        ctx.request_repaint();
+    }
+    if let Some(index) = pending_cut {
+        let count = app.tail_size(index);
+        let confirmed=rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Export up to here and delete")
+            .set_description(format!("This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. A full backup is taken and the JSON file is verified.\n\nContinue?"))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if confirmed == rfd::MessageDialogResult::Yes
+            && let Some(path) = rfd::FileDialog::new()
+                .set_title("Export to a new JSON file and delete from session")
+                .add_filter("JSON file", &["json"])
+                .set_file_name(format!(
+                    "last-{count}-messages-{}.json",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ))
+                .save_file()
+        {
+            app.cut_tail(index, &path);
+        }
     }
 
     if app.show_about {
         let mut open = app.show_about;
         let db_path = app.db_path.display().to_string();
-        egui::Window::new("Hakkında")
+        egui::Window::new("About")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -606,11 +680,17 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .size(16.0)
                         .color(TEXT_MAIN),
                 );
-                ui.label(format!("Sürüm v{}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Version v{}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(6.0);
-                ui.label("OpenCode oturumlarını okumak ve metinlerini düzenlemek için yerel masaüstü uygulaması.");
+                ui.label(
+                    "A local desktop app for reading OpenCode sessions and editing their text.",
+                );
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("Veritabanı: {db_path}")).small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("Database: {db_path}"))
+                        .small()
+                        .color(TEXT_MUTED),
+                );
             });
         app.show_about = open;
     }
@@ -640,13 +720,13 @@ fn build_edit_tabs(app: &EditorApp) -> Vec<EditTab> {
         }
         let target = EditorApp::part_target(msg, part);
         let name = if msg.role == "user" {
-            "Mesaj".to_string()
+            "Message".to_string()
         } else if msg.role == "compaction" {
-            "Özet".to_string()
+            "Summary".to_string()
         } else if part.kind == "reasoning" {
             "Thinking".to_string()
         } else {
-            "Cevap".to_string()
+            "Response".to_string()
         };
         tabs.push(EditTab {
             active: target == edit.target,
@@ -670,11 +750,17 @@ fn message_id(target: &TextTarget) -> &str {
 fn draw_message_card(
     ui: &mut egui::Ui,
     app: &EditorApp,
-    msg: &MessageItem,
+    group: &[MessageItem],
     pending_edit: &mut Option<(TextTarget, String, String)>,
-) {
-    let is_editing = app.is_target_in_message(&msg.id);
-    let has_thinking = msg.parts.iter().any(|part| part.kind == "reasoning");
+    pending_ai: &mut Option<TextTarget>,
+    hover: bool,
+) -> bool {
+    let mut cut = false;
+    let msg = &group[0];
+    let is_editing = group.iter().any(|m| app.is_target_in_message(&m.id));
+    let last = group.last().unwrap();
+    let grouped = msg.role == "assistant"
+        && (group.len() > 1 || last.parts.iter().any(|p| p.kind == "reasoning"));
     let fill = match msg.role.as_str() {
         "user" => BG_USER_CARD,
         "assistant" => BG_ASSISTANT_CARD,
@@ -698,79 +784,131 @@ fn draw_message_card(
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if is_editing {
-                        chip(ui, "Düzenleniyor", ACCENT_DARK, ACCENT_SOFT, ACCENT);
-                    }
-                    if has_thinking {
-                        chip(ui, "Thinking", PURPLE_TEXT, PURPLE_BG, PURPLE_BG);
+                    if hover {
+                        cut=ui.add_enabled(!app.is_saving() && !app.has_unsaved_changes(),
+                            egui::Button::new(RichText::new(if group.len()>1 {"Export from group and delete"}else{"Export up to here and delete"}).size(12.).color(Color32::from_rgb(166,44,42))))
+                            .on_hover_text("Exports from this message through the last one. Finish unsaved edits first.")
+                            .clicked();
+                    } else if is_editing {
+                        chip(ui, "Editing", ACCENT_DARK, ACCENT_SOFT, ACCENT);
                     }
                 });
             });
             ui.add_space(6.0);
-            for (index, part) in msg.parts.iter().enumerate() {
-                ui.push_id((&msg.id, index), |ui| {
-                    if part.editable {
-                        ui.add(
-                            egui::Label::new(RichText::new(&part.text).size(13.5).color(TEXT_MAIN))
-                                .wrap(),
-                        );
-                        ui.add_space(4.0);
-                        let target = EditorApp::part_target(msg, part);
-                        let is_current = app
-                            .editing
-                            .as_ref()
-                            .is_some_and(|edit| edit.target == target);
-                        if is_current {
-                            chip(ui, "Düzenleniyor", ACCENT_DARK, ACCENT_SOFT, ACCENT);
-                        } else {
-                            let text = if msg.role == "user" {
-                                "Düzenle"
-                            } else if part.kind == "reasoning" {
-                                "Thinking'i düzenle"
-                            } else {
-                                "Cevabı düzenle"
-                            };
-                            if secondary_button(ui, text, !app.is_saving()) {
-                                *pending_edit = Some((
-                                    target,
-                                    part.text.clone(),
-                                    role_label(&msg.role).to_string(),
-                                ));
-                            }
+            if grouped {
+                let steps=group.len()-1+usize::from(last.parts.iter().any(|p|p.kind!="text"));
+                egui::CollapsingHeader::new(RichText::new(format!("Thinking and steps · {steps}")).color(PURPLE_TEXT).strong())
+                    .id_salt("steps")
+                    .default_open(!app.message_search.trim().is_empty())
+                    .show(ui,|ui|{
+                        for m in group {
+                            draw_parts(ui, app, m, pending_edit, pending_ai, |kind| {
+                                m.id != last.id || kind != "text"
+                            });
                         }
+                    });
+            }
+            draw_parts(ui, app, last, pending_edit, pending_ai, |kind| {
+                !grouped || kind == "text"
+            });
+        });
+    cut
+}
+
+fn draw_parts(
+    ui: &mut egui::Ui,
+    app: &EditorApp,
+    msg: &MessageItem,
+    pending_edit: &mut Option<(TextTarget, String, String)>,
+    pending_ai: &mut Option<TextTarget>,
+    include: impl Fn(&str) -> bool,
+) {
+    for (index, part) in msg.parts.iter().enumerate() {
+        if !include(&part.kind) {
+            continue;
+        }
+        ui.push_id((&msg.id, index), |ui| {
+            if part.editable {
+                ui.add(
+                    egui::Label::new(RichText::new(&part.text).size(13.5).color(TEXT_MAIN)).wrap(),
+                );
+                ui.add_space(4.0);
+                let target = EditorApp::part_target(msg, part);
+                let is_current = app
+                    .editing
+                    .as_ref()
+                    .is_some_and(|edit| edit.target == target);
+                if is_current {
+                    chip(ui, "Editing", ACCENT_DARK, ACCENT_SOFT, ACCENT);
+                } else {
+                    let text = if msg.role == "user" {
+                        "Edit"
+                    } else if part.kind == "reasoning" {
+                        "Edit thinking"
                     } else {
-                        let title = format!("{} (salt okunur)", read_only_label(&part.kind));
-                        egui::CollapsingHeader::new(
-                            RichText::new(title).size(11.5).color(TEXT_MUTED),
-                        )
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            if part.text.trim().is_empty() {
-                                ui.label(RichText::new("(boş)").size(11.5).color(TEXT_MUTED));
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&part.text).size(12.0).color(TEXT_MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    }
-                });
-                if index + 1 < msg.parts.len() {
-                    ui.add_space(4.0);
+                        "Edit response"
+                    };
+                    let can_edit = !app.is_saving() && !app.ai.has_active_apply();
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, text, can_edit) {
+                            *pending_edit = Some((
+                                target.clone(),
+                                part.text.clone(),
+                                role_label(&msg.role).to_string(),
+                            ));
+                        }
+                        if ui
+                            .add_enabled(
+                                can_edit,
+                                egui::Button::new(
+                                    RichText::new("Edit with OpenCode")
+                                        .size(12.0)
+                                        .color(ACCENT_DARK),
+                                )
+                                .fill(ACCENT_SOFT)
+                                .stroke(Stroke::new(1.0, ACCENT))
+                                .corner_radius(8)
+                                .min_size(egui::vec2(0.0, 30.0)),
+                            )
+                            .on_hover_text(
+                                "Rewrite this text with the selected model. You can select more than one text.",
+                            )
+                            .clicked()
+                        {
+                            *pending_ai = Some(target);
+                        }
+                    });
                 }
+            } else {
+                let title = format!("{} (read-only)", read_only_label(&part.kind));
+                egui::CollapsingHeader::new(RichText::new(title).size(11.5).color(TEXT_MUTED))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if part.text.trim().is_empty() {
+                            ui.label(RichText::new("(empty)").size(11.5).color(TEXT_MUTED));
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&part.text).size(12.0).color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
             }
         });
+        if index + 1 < msg.parts.len() {
+            ui.add_space(4.0);
+        }
+    }
 }
 
 fn read_only_label(kind: &str) -> String {
     match kind {
-        "reasoning" => "Akıl yürütme".to_string(),
-        "tool" => "Araç".to_string(),
-        "summary" => "Özet".to_string(),
-        "idle" => "Durum".to_string(),
+        "reasoning" => "Reasoning".to_string(),
+        "tool" => "Tool".to_string(),
+        "summary" => "Summary".to_string(),
+        "idle" => "Status".to_string(),
         other => kind_label(other).to_string(),
     }
 }
@@ -864,24 +1002,24 @@ fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
 
 fn status_summary(app: &EditorApp) -> (&'static str, Color32, Color32) {
     if app.status_is_error {
-        return ("Hata", RED, RED_BG);
+        return ("Error", RED, RED_BG);
     }
     if app.is_saving() {
-        return ("Kaydediliyor", AMBER, AMBER_BG);
+        return ("Saving", AMBER, AMBER_BG);
     }
-    if app.status.starts_with("Kaydedildi") {
-        return ("Kaydedildi", GREEN, GREEN_BG);
+    if app.status.starts_with("Saved") {
+        return ("Saved", GREEN, GREEN_BG);
     }
-    if app.status.starts_with("İçe aktarıldı") {
-        return ("İçe aktarıldı", GREEN, GREEN_BG);
+    if app.status.starts_with("Imported") {
+        return ("Imported", GREEN, GREEN_BG);
     }
-    if app.status.starts_with("Dışa aktarıldı") {
-        return ("Dışa aktarıldı", GREEN, GREEN_BG);
+    if app.status.starts_with("Exported") {
+        return ("Exported", GREEN, GREEN_BG);
     }
-    ("Hazır", GREEN, GREEN_BG)
+    ("Ready", GREEN, GREEN_BG)
 }
 
-fn apply_theme(ctx: &egui::Context) {
+pub(crate) fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Light);
     let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BG_APP;

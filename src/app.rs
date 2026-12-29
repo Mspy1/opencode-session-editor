@@ -3,7 +3,9 @@ use crate::db::{
     unique_backup_path, update_text_with_undo,
 };
 use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
-use crate::transfer::{export_session_json, import_session_json};
+use crate::transfer::{
+    TAIL_FORMAT, append_tail_json, export_session_json, export_tail_json, import_session_json,
+};
 use eframe::egui;
 use rusqlite::Connection;
 use serde_json::Value;
@@ -42,7 +44,12 @@ pub struct EditorApp {
     pub show_about: bool,
     pub(crate) message_scroll_generation: u64,
     pub(crate) pending_scroll_to_bottom: bool,
+    pub(crate) tail_count: usize,
+    loaded_version: Option<i64>,
+    pub(crate) heights: Vec<f32>,
+    matches: Option<(String, std::sync::Arc<[usize]>)>,
     pending_save: Option<Receiver<SaveOutcome>>,
+    pub ai: crate::ai::AiWorkspace,
 }
 
 impl EditorApp {
@@ -56,14 +63,19 @@ impl EditorApp {
             messages: Vec::new(),
             editing: None,
             message_search: String::new(),
-            status: "Hazır. Soldan bir oturum seçin.".to_string(),
+            status: "Ready. Select a session on the left.".to_string(),
             status_is_error: false,
             backup_done: false,
             startup_error: None,
             show_about: false,
+            tail_count: 10,
+            loaded_version: None,
+            heights: Vec::new(),
+            matches: None,
             message_scroll_generation: 0,
             pending_scroll_to_bottom: false,
             pending_save: None,
+            ai: crate::ai::AiWorkspace::new(),
         };
         app.reload_sessions();
         app
@@ -84,9 +96,14 @@ impl EditorApp {
             backup_done: false,
             startup_error: Some(message),
             show_about: false,
+            tail_count: 10,
+            loaded_version: None,
+            heights: Vec::new(),
+            matches: None,
             message_scroll_generation: 0,
             pending_scroll_to_bottom: false,
             pending_save: None,
+            ai: crate::ai::AiWorkspace::new(),
         }
     }
 
@@ -111,12 +128,12 @@ impl EditorApp {
     }
 
     pub(crate) fn warn_unsaved(&mut self) {
-        self.set_error("Kaydedilmemiş değişiklik var; önce Kaydet veya İptal.");
+        self.set_error("You have unsaved changes; Save or Cancel first.");
     }
 
     fn save_pending(&mut self) -> bool {
         if self.pending_save.is_some() {
-            self.set_error("Kaydetme sürüyor; lütfen bekleyin.");
+            self.set_error("Saving is in progress; please wait.");
             true
         } else {
             false
@@ -125,6 +142,10 @@ impl EditorApp {
 
     pub fn begin_edit(&mut self, target: TextTarget, original: String, label: String) {
         if self.save_pending() {
+            return;
+        }
+        if self.ai.has_active_apply() {
+            self.set_error("OpenCode is applying changes; please wait.");
             return;
         }
         if self.has_unsaved_changes() {
@@ -144,7 +165,7 @@ impl EditorApp {
             return;
         }
         self.editing = None;
-        self.set_status("Düzenleme iptal edildi.");
+        self.set_status("Editing cancelled.");
     }
 
     pub fn select_session(&mut self, id: &str) {
@@ -161,18 +182,36 @@ impl EditorApp {
         self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
         self.pending_scroll_to_bottom = true;
         self.reload_messages();
+        if let Some(id) = self.selected_session.clone() {
+            self.ai.load_targets(&id, &self.messages);
+        }
     }
 
-    pub(crate) fn filtered_messages(&self) -> Vec<&MessageItem> {
+    #[cfg(test)]
+    fn filtered_messages(&mut self) -> Vec<&MessageItem> {
+        self.filtered_indices()
+            .iter()
+            .map(|&i| &self.messages[i])
+            .collect()
+    }
+
+    pub(crate) fn filtered_indices(&mut self) -> std::sync::Arc<[usize]> {
         let trimmed = self.message_search.trim();
-        if trimmed.is_empty() {
-            return self.messages.iter().collect();
+        if let Some((query, indices)) = &self.matches {
+            if query == trimmed {
+                return indices.clone();
+            }
         }
         let q_turkish = fold_turkish(trimmed);
         let q_plain = trimmed.to_lowercase();
-        self.messages
+        let indices: Vec<_> = self
+            .messages
             .iter()
-            .filter(|msg| {
+            .enumerate()
+            .filter(|(_, msg)| {
+                if trimmed.is_empty() {
+                    return true;
+                }
                 let haystacks = std::iter::once(msg.id.as_str())
                     .chain(std::iter::once(role_label(&msg.role)))
                     .chain(msg.parts.iter().map(|part| part.text.as_str()));
@@ -181,7 +220,11 @@ impl EditorApp {
                         || text.to_lowercase().contains(&q_plain)
                 })
             })
-            .collect()
+            .map(|(i, _)| i)
+            .collect();
+        let result: std::sync::Arc<[usize]> = indices.into();
+        self.matches = Some((trimmed.into(), result.clone()));
+        result
     }
 
     pub(crate) fn part_target(msg: &MessageItem, part: &PartItem) -> TextTarget {
@@ -235,11 +278,12 @@ impl EditorApp {
                     if !self.sessions.iter().any(|s| &s.id == selected) {
                         self.selected_session = None;
                         self.messages.clear();
+                        self.matches = None;
                     }
                 }
                 Ok(())
             }
-            Err(e) => Err(format!("Oturumlar yüklenemedi: {}", friendly_error(&e))),
+            Err(e) => Err(format!("Could not load sessions: {}", friendly_error(&e))),
         }
     }
 
@@ -250,20 +294,28 @@ impl EditorApp {
     }
 
     fn try_reload_messages(&mut self) -> Result<(), String> {
+        self.matches = None;
+        self.heights.clear();
         let Some(id) = self.selected_session.clone() else {
             self.messages.clear();
             return Ok(());
         };
         let result = match self.conn.as_ref() {
-            Some(conn) => load_messages(conn, &id),
+            Some(conn) => {
+                self.loaded_version = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok();
+                load_messages(conn, &id)
+            }
             None => return Ok(()),
         };
         match result {
             Ok(messages) => {
                 self.messages = messages;
+                if let Some(id) = self.selected_session.clone() {
+                    self.ai.load_targets(&id, &self.messages);
+                }
                 Ok(())
             }
-            Err(e) => Err(format!("Mesajlar yüklenemedi: {}", friendly_error(&e))),
+            Err(e) => Err(format!("Could not load messages: {}", friendly_error(&e))),
         }
     }
 
@@ -274,12 +326,9 @@ impl EditorApp {
     }
 
     fn ensure_backup(&mut self) -> bool {
-        if self.backup_done {
-            return true;
-        }
         let backup_result = {
             let Some(conn) = self.conn.as_ref() else {
-                self.set_error("Veritabanı bağlantısı yok.");
+                self.set_error("No database connection.");
                 return false;
             };
             let backup_path = unique_backup_path(&self.db_path, chrono::Local::now());
@@ -292,7 +341,7 @@ impl EditorApp {
             }
             Err(e) => {
                 self.set_error(format!(
-                    "Yedek alınamadı, kayıt yapılmadı: {}",
+                    "Backup failed; nothing was saved: {}",
                     friendly_error(&e)
                 ));
                 false
@@ -307,7 +356,7 @@ impl EditorApp {
             .and_then(|id| self.sessions.iter().find(|session| &session.id == id))
             .map(|session| session.title.trim())
             .filter(|title| !title.is_empty())
-            .unwrap_or("opencode-oturumu");
+            .unwrap_or("opencode-session");
         let mut safe = String::new();
         for ch in title.chars() {
             if ch.is_alphanumeric() || ch == '-' || ch == '_' {
@@ -318,7 +367,7 @@ impl EditorApp {
         }
         let safe = safe.trim_matches('-');
         let safe: String = if safe.is_empty() {
-            "opencode-oturumu".to_string()
+            "opencode-session".to_string()
         } else {
             safe.chars().take(60).collect()
         };
@@ -328,7 +377,58 @@ impl EditorApp {
         )
     }
 
+    pub(crate) fn tail_size(&self, index: usize) -> usize {
+        let chat = |m: &MessageItem| matches!(m.role.as_str(), "user" | "assistant");
+        if !self.messages.get(index).is_some_and(chat) {
+            return 0;
+        }
+        self.messages[index..].iter().filter(|m| chat(m)).count()
+    }
+
+    pub(crate) fn cut_tail(&mut self, index: usize, path: &Path) -> bool {
+        if self.save_pending() {
+            return false;
+        }
+        if self.has_unsaved_changes() {
+            self.warn_unsaved();
+            return false;
+        }
+        let count = self.tail_size(index);
+        let Some(id) = self.selected_session.clone() else {
+            return false;
+        };
+        if count == 0 || !self.ensure_backup() {
+            return false;
+        }
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if let Err(e) = crate::transfer::cut_tail_json(
+            conn,
+            &id,
+            &self.messages[index..],
+            path,
+            self.loaded_version,
+        ) {
+            self.set_error(format!("Messages were not deleted: {e}"));
+            return false;
+        }
+        self.tail_count = count;
+        self.editing = None;
+        self.reload_sessions();
+        self.select_session(&id);
+        self.set_status(format!(
+            "Exported and deleted {count} messages: {}",
+            path.display()
+        ));
+        true
+    }
+
     pub fn export_selected_to(&mut self, path: &Path) -> bool {
+        self.export_to(path, None)
+    }
+
+    pub fn export_to(&mut self, path: &Path, count: Option<usize>) -> bool {
         if self.save_pending() {
             return false;
         }
@@ -337,39 +437,44 @@ impl EditorApp {
             return false;
         }
         let Some(session_id) = self.selected_session.clone() else {
-            self.set_error("Önce bir oturum seçin.");
+            self.set_error("Select a session first.");
             return false;
         };
-        let result = match self.conn.as_ref() {
-            Some(conn) => export_session_json(conn, &session_id),
-            None => {
-                self.set_error("Veritabanı bağlantısı yok.");
+        let result = match (self.conn.as_ref(), count) {
+            (Some(conn), Some(n)) => export_tail_json(conn, &session_id, n),
+            (Some(conn), None) => export_session_json(conn, &session_id),
+            (None, _) => {
+                self.set_error("No database connection.");
                 return false;
             }
         };
         let exported = match result {
             Ok(value) => value,
             Err(message) => {
-                self.set_error(format!("Dışa aktarılamadı: {message}"));
+                self.set_error(format!("Could not export: {message}"));
                 return false;
             }
         };
         let json = match serde_json::to_string_pretty(&exported) {
             Ok(json) => json,
             Err(e) => {
-                self.set_error(format!("Dışa aktarılamadı: {e}"));
+                self.set_error(format!("Could not export: {e}"));
                 return false;
             }
         };
         if let Err(e) = std::fs::write(path, json) {
-            self.set_error(format!("Dosya yazılamadı: {e}"));
+            self.set_error(format!("Could not write file: {e}"));
             return false;
         }
-        self.set_status(format!("Dışa aktarıldı: {}", path.display()));
+        self.set_status(format!("Exported: {}", path.display()));
         true
     }
 
     pub fn import_from_path(&mut self, path: &Path) -> bool {
+        self.import_file(path, false)
+    }
+
+    pub fn import_file(&mut self, path: &Path, append: bool) -> bool {
         if self.save_pending() {
             return false;
         }
@@ -380,25 +485,43 @@ impl EditorApp {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) => {
-                self.set_error(format!("Dosya okunamadı: {e}"));
+                self.set_error(format!("Could not read file: {e}"));
                 return false;
             }
         };
         let payload: Value = match serde_json::from_str(&raw) {
             Ok(value) => value,
             Err(e) => {
-                self.set_error(format!("Geçersiz JSON dosyası: {e}"));
+                self.set_error(format!("Invalid JSON file: {e}"));
                 return false;
             }
         };
+        if append != (payload["format"] == TAIL_FORMAT) {
+            self.set_error(if append {
+                "Select a recent-messages file."
+            } else {
+                "For this file, select a target session and use Append to end."
+            });
+            return false;
+        }
+        let target = if append {
+            self.selected_session.clone()
+        } else {
+            None
+        };
+        if append && target.is_none() {
+            self.set_error("Select a target session first.");
+            return false;
+        }
         if !self.ensure_backup() {
             return false;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let result = match self.conn.as_ref() {
-            Some(conn) => import_session_json(conn, &payload, now_ms),
-            None => {
-                self.set_error("Veritabanı bağlantısı yok.");
+        let result = match (self.conn.as_ref(), target) {
+            (Some(conn), Some(id)) => append_tail_json(conn, &id, &payload, now_ms),
+            (Some(conn), None) => import_session_json(conn, &payload, now_ms),
+            (None, _) => {
+                self.set_error("No database connection.");
                 return false;
             }
         };
@@ -407,14 +530,22 @@ impl EditorApp {
                 self.editing = None;
                 self.reload_sessions();
                 self.select_session(&imported.session_id);
+                if append {
+                    self.tail_count = imported.message_count;
+                    self.set_status(format!(
+                        "Appended {} messages to the session: {}",
+                        imported.message_count, imported.title
+                    ));
+                    return true;
+                }
                 self.set_status(format!(
-                    "İçe aktarıldı: {} ({} mesaj, yeni oturum {})",
+                    "Imported: {} ({} messages, new session {})",
                     imported.title, imported.message_count, imported.session_id
                 ));
                 true
             }
             Err(message) => {
-                self.set_error(format!("İçe aktarılamadı: {message}"));
+                self.set_error(format!("Could not import: {message}"));
                 false
             }
         }
@@ -430,7 +561,7 @@ impl EditorApp {
                 update_text_with_undo(conn, &self.db_path, &edit.target, &edit.buffer, now_ms)
             }
             None => {
-                self.set_error("Veritabanı bağlantısı yok.");
+                self.set_error("No database connection.");
                 return false;
             }
         };
@@ -440,7 +571,7 @@ impl EditorApp {
                 true
             }
             Err(e) => {
-                self.set_error(format!("Kaydedilemedi: {}", friendly_error(&e)));
+                self.set_error(format!("Could not save: {}", friendly_error(&e)));
                 false
             }
         }
@@ -449,10 +580,11 @@ impl EditorApp {
     fn finish_saved(&mut self, label: &str, target: &TextTarget, new_text: &str) {
         self.editing = None;
         self.apply_saved_edit_to_memory(target, new_text);
-        self.set_status(format!("Kaydedildi: {label}"));
+        self.set_status(format!("Saved: {label}"));
     }
 
     fn apply_saved_edit_to_memory(&mut self, target: &TextTarget, new_text: &str) {
+        self.matches = None;
         match target {
             TextTarget::UserMessage { message_id } => {
                 if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
@@ -487,7 +619,7 @@ impl EditorApp {
 
     pub fn start_save(&mut self, now_ms: i64) {
         if self.pending_save.is_some() {
-            self.set_error("Kaydetme sürüyor; lütfen bekleyin.");
+            self.set_error("Saving is in progress; please wait.");
             return;
         }
         let Some(edit) = self.editing.clone() else {
@@ -499,7 +631,7 @@ impl EditorApp {
             let result = (|| -> Result<(), String> {
                 let conn = crate::db::open_db(&db_path).map_err(|e| friendly_error(&e))?;
                 update_text_with_undo(&conn, &db_path, &edit.target, &edit.buffer, now_ms)
-                    .map_err(|e| format!("Kaydedilemedi: {}", friendly_error(&e)))?;
+                    .map_err(|e| format!("Could not save: {}", friendly_error(&e)))?;
                 Ok(())
             })();
             let _ = sender.send(SaveOutcome {
@@ -510,7 +642,52 @@ impl EditorApp {
             });
         });
         self.pending_save = Some(receiver);
-        self.set_status("Kaydediliyor...");
+        self.set_status("Saving...");
+    }
+
+    pub fn open_ai_for(&mut self, target: &TextTarget) {
+        if self.save_pending() {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.warn_unsaved();
+            return;
+        }
+        if self.ai.has_active_apply() {
+            self.set_error("OpenCode is applying changes; please wait.");
+            return;
+        }
+        let Some(id) = self.selected_session.clone() else {
+            self.set_error("Select a session first.");
+            return;
+        };
+        self.editing = None;
+        self.ai.open_for(&id, &self.messages, target);
+    }
+
+    pub fn poll_ai(&mut self, ctx: &egui::Context) {
+        let can_apply = self.editing.is_none() && self.pending_save.is_none();
+        let tick = self.ai.tick(&self.db_path, ctx, can_apply);
+        for job in tick.applied {
+            if self.selected_session.as_deref() == Some(job.session_id.as_str()) {
+                for edit in &job.edits {
+                    self.apply_saved_edit_to_memory(&edit.target, &edit.new_text);
+                }
+                self.heights.clear();
+                if let Some(id) = self.selected_session.clone() {
+                    self.ai.load_targets(&id, &self.messages);
+                }
+                self.set_status(format!(
+                    "OpenCode updated {} text(s) (undo record saved).",
+                    job.edits.len()
+                ));
+            } else {
+                self.set_status(format!(
+                    "OpenCode updated {} text(s) in another session.",
+                    job.edits.len()
+                ));
+            }
+        }
     }
 
     pub fn poll_save(&mut self, ctx: &egui::Context) {
@@ -523,7 +700,7 @@ impl EditorApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending_save = None;
-                    self.set_error("Kaydetme işlemi beklenmedik şekilde sonlandı.");
+                    self.set_error("Saving ended unexpectedly.");
                     return;
                 }
             },
@@ -557,34 +734,34 @@ pub(crate) fn format_ms(ms: i64) -> String {
 
 pub(crate) fn role_label(role: &str) -> &str {
     match role {
-        "user" => "Kullanıcı",
-        "assistant" => "Asistan",
-        "system" => "Sistem",
-        "synthetic" => "Sentetik",
-        "compaction" => "Sıkıştırma özeti",
-        "idle" => "Durum",
+        "user" => "User",
+        "assistant" => "Assistant",
+        "system" => "System",
+        "synthetic" => "Synthetic",
+        "compaction" => "Compaction summary",
+        "idle" => "Status",
         other => other,
     }
 }
 
 pub(crate) fn kind_label(kind: &str) -> &str {
     match kind {
-        "text" => "Metin",
-        "reasoning" => "Akıl yürütme",
-        "tool" => "Araç",
-        "summary" => "Özet",
-        "idle" => "Durum",
+        "text" => "Text",
+        "reasoning" => "Reasoning",
+        "tool" => "Tool",
+        "summary" => "Summary",
+        "idle" => "Status",
         other => other,
     }
 }
 
 pub(crate) fn target_desc(target: &TextTarget) -> String {
     match target {
-        TextTarget::UserMessage { .. } => "Kullanıcı mesajı".to_string(),
+        TextTarget::UserMessage { .. } => "User message".to_string(),
         TextTarget::AssistantPart { ordinal, .. } => {
-            format!("Asistan metni (parça {ordinal})")
+            format!("Assistant text (part {ordinal})")
         }
-        TextTarget::CompactionSummary { .. } => "Sıkıştırma özeti".to_string(),
+        TextTarget::CompactionSummary { .. } => "Compaction summary".to_string(),
     }
 }
 
@@ -643,6 +820,301 @@ mod tests {
     }
 
     #[test]
+    fn tail_round_trip() {
+        let f = fixture();
+        let path = f.path.with_extension("json");
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        assert!(app.export_to(&path, Some(1)));
+        let payload: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
+        assert!(payload["messages"][0].get("id").is_none());
+        assert!(payload.get("info").is_none());
+        assert!(!app.import_from_path(&path));
+        for size in [3, 4] {
+            assert!(app.import_file(&path, true));
+            assert_eq!(app.tail_count, 1);
+            assert_eq!(app.messages.len(), size);
+            assert_eq!(app.messages[size - 1].parts, app.messages[1].parts);
+            assert_ne!(app.messages[size - 1].id, app.messages[size - 2].id);
+            assert_eq!(app.messages[size - 1].seq, size as i64);
+            assert!(app.pending_scroll_to_bottom);
+        }
+    }
+
+    #[test]
+    fn tail_cut_includes_selected_and_filtered_replies_and_restores_parts() {
+        let f = fixture();
+        let path = f.dir.path().join("cut.json");
+        f.conn
+            .execute_batch("INSERT INTO session_message VALUES ('sys','s1','system',3,0,0,'{}')")
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.message_search = "eski".into();
+        assert_eq!(app.tail_size(0), 2);
+        assert_eq!(app.tail_size(2), 0);
+        assert!(app.cut_tail(0, &path), "{}", app.status);
+        assert!(app.backup_done);
+        assert_eq!(app.tail_count, 2);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "sys");
+        app.tail_count = 99;
+        assert!(app.import_file(&path, true));
+        assert_eq!(app.tail_count, 2);
+        assert_eq!(app.messages[1].parts[0].text, "eski");
+        assert_eq!(app.messages[2].parts.len(), 3);
+    }
+
+    #[test]
+    fn tail_cut_keeps_prior_messages_and_refuses_overwrite() {
+        let f = fixture();
+        let path = f.dir.path().join("cut.json");
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        std::fs::write(&path, "protected").unwrap();
+        assert!(!app.cut_tail(1, &path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "protected");
+        assert!(app.cut_tail(1, &path.with_file_name("new.json")));
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "u1");
+    }
+
+    #[test]
+    fn tail_cut_rejects_changed_selection_corruption_and_rolls_back_sql_errors() {
+        for sql in [
+            "INSERT INTO session_message VALUES ('new','s1','user',3,0,0,'{\"text\":\"new\"}')",
+            "UPDATE session_part SET data='broken' WHERE ordinal=0",
+            "CREATE TRIGGER fail BEFORE DELETE ON session_message BEGIN SELECT RAISE(ABORT,'no'); END",
+        ] {
+            let f = fixture();
+            let mut app = EditorApp::new(f.conn, f.path);
+            app.select_session("s1");
+            app.conn.as_ref().unwrap().execute_batch(sql).unwrap();
+            assert!(!app.cut_tail(0, &f.dir.path().join("cut.json")));
+            let db = app.conn.as_ref().unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM session_part", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                3
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM session_message WHERE id IN ('u1','a1')",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn tail_cut_blocks_external_tool_output_change() {
+        let f = fixture();
+        let other = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        other.execute_batch("UPDATE session_part SET data=json_set(data,'$.state.output','changed') WHERE ordinal=2").unwrap();
+        assert!(!app.cut_tail(1, &f.dir.path().join("cut.json")));
+    }
+
+    #[test]
+    fn tail_cut_blocks_inconsistent_part_type() {
+        let f = fixture();
+        f.conn
+            .execute_batch(
+                "UPDATE session_part SET data=json_set(data,'$.type','tool') WHERE ordinal=1",
+            )
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        assert!(!app.cut_tail(1, &f.dir.path().join("cut.json")));
+    }
+
+    #[test]
+    fn tail_action_appears_on_card_hover() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        let mut pointer = None;
+        for frame in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1500., 900.),
+                )),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui));
+            out.textures_delta.clear();
+            let text_pos = |s: &str| {
+                out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => {
+                        Some(t.pos + egui::vec2(3., 3.))
+                    }
+                    _ => None,
+                })
+            };
+            if frame == 1 {
+                assert!(text_pos("Export up to here and delete").is_none());
+                pointer = Some(text_pos("eski").unwrap());
+            }
+            if frame == 3 {
+                assert!(text_pos("Export up to here and delete").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn ai_panel_renders_inside_the_app() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.open_ai_for(&TextTarget::UserMessage {
+            message_id: "u1".into(),
+        });
+        app.ai.models_error = Some("test modu".into());
+        app.ai.selected_model = Some(crate::ai::ModelChoice {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            name: "Deneme Modeli".into(),
+        });
+        app.ai.instruction = "kısalt".into();
+        assert!(app.ai.visible);
+        assert_eq!(app.ai.selected_count(), 1);
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1500., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::draw(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    Some(t.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            labels.contains(&"Edit with OpenCode"),
+            "AI panel missing: {labels:?}"
+        );
+        assert!(labels.iter().any(|l| l.contains("1 selected")));
+        assert!(labels.iter().any(|l| l.contains("1 · Model")));
+        assert!(labels.iter().any(|l| l.contains("2 · Texts to edit")));
+    }
+
+    #[test]
+    fn grouped_thinking() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let mut step = app.messages[1].clone();
+        step.parts.truncate(1);
+        for i in 0..10 {
+            step.id = format!("step{i}");
+            app.messages.insert(1, step.clone());
+        }
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1500., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::draw(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    Some(t.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(labels.contains(&"Thinking and steps · 11"));
+        assert!(labels.contains(&"yanıt"));
+        assert!(!labels.contains(&"düşünce"));
+    }
+
+    #[test]
+    fn long_history() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let mut msg = app.messages[0].clone();
+        msg.parts[0].text = "Merhaba dünya. ".repeat(50);
+        app.messages = (0..1000)
+            .map(|i| {
+                msg.id = format!("msg_{i}");
+                msg.clone()
+            })
+            .collect();
+        app.messages[999].parts[0].text = "SON_MESAJ".into();
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let mut shapes = 0;
+        for frame in 0..8 {
+            let start = std::time::Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1500., 900.),
+                )),
+                ..Default::default()
+            };
+            let mut input = input;
+            if frame >= 5 {
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(egui::pos2(620., 460.)));
+                input.events.push(egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    phase: egui::TouchPhase::Move,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., 300.),
+                    modifiers: Default::default(),
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui));
+            out.textures_delta.clear();
+            let last_visible=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="SON_MESAJ" && s.clip_rect.contains(t.pos)));
+            if frame == 4 {
+                assert!(last_visible, "newest message should be visible");
+            }
+            if frame == 7 {
+                assert!(!last_visible, "scrolling up must leave bottom");
+            }
+            shapes = out.shapes.len();
+            eprintln!("frame {:?}, shapes {shapes}", start.elapsed());
+        }
+        assert!(shapes < 800);
+    }
+
+    #[test]
     fn begin_edit_and_cancel_manage_buffer() {
         let f = fixture();
         let mut app = EditorApp::new(f.conn, f.path.clone());
@@ -652,13 +1124,13 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
 
         let edit = app.editing.as_ref().unwrap();
         assert_eq!(edit.buffer, "eski");
         assert_eq!(edit.original, "eski");
-        assert_eq!(edit.label, "Kullanıcı");
+        assert_eq!(edit.label, "User");
         app.editing.as_mut().unwrap().buffer = "değişti".into();
         app.cancel_edit();
         assert!(app.editing.is_none());
@@ -695,7 +1167,7 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
         app.editing.as_mut().unwrap().buffer = "yeni metin".into();
 
@@ -704,7 +1176,7 @@ mod tests {
         assert!(saved);
         assert!(app.editing.is_none());
         assert!(!app.status_is_error, "status: {}", app.status);
-        assert!(app.status.contains("Kaydedildi"), "status: {}", app.status);
+        assert!(app.status.contains("Saved"), "status: {}", app.status);
         assert_eq!(app.messages[0].parts[0].text, "yeni metin");
         let undo_path = f.dir.path().join("opencode.db.undo.jsonl");
         let undo = std::fs::read_to_string(&undo_path).unwrap();
@@ -727,7 +1199,7 @@ mod tests {
                 ordinal: 0,
             },
             "düşünce".into(),
-            "Asistan".into(),
+            "Assistant".into(),
         );
         app.editing.as_mut().unwrap().buffer = "yeni düşünce".into();
 
@@ -764,7 +1236,7 @@ mod tests {
                 message_id: "c1".into(),
             },
             "eski özet".into(),
-            "Sıkıştırma özeti".into(),
+            "Compaction summary".into(),
         );
         app.editing.as_mut().unwrap().buffer = "yeni özet metni".into();
 
@@ -794,7 +1266,7 @@ mod tests {
                 ordinal: 2,
             },
             tool_text.clone(),
-            "Asistan".into(),
+            "Assistant".into(),
         );
         app.editing.as_mut().unwrap().buffer = "değiştirilmiş araç çıktısı".into();
 
@@ -803,7 +1275,7 @@ mod tests {
         assert!(!saved);
         assert!(app.status_is_error);
         assert!(
-            app.status.contains("düzenlenemez"),
+            app.status.contains("cannot be edited"),
             "status: {}",
             app.status
         );
@@ -821,7 +1293,7 @@ mod tests {
         let user_target = TextTarget::UserMessage {
             message_id: "u1".into(),
         };
-        app.begin_edit(user_target.clone(), "eski".into(), "Kullanıcı".into());
+        app.begin_edit(user_target.clone(), "eski".into(), "User".into());
         app.editing.as_mut().unwrap().buffer = "değişti".into();
         assert!(app.has_unsaved_changes());
 
@@ -829,7 +1301,7 @@ mod tests {
         assert_eq!(app.selected_session.as_deref(), Some("s1"));
         assert_eq!(app.editing.as_ref().unwrap().buffer, "değişti");
         assert!(
-            app.status.contains("Kaydedilmemiş"),
+            app.status.contains("unsaved changes"),
             "status: {}",
             app.status
         );
@@ -840,7 +1312,7 @@ mod tests {
                 ordinal: 0,
             },
             "düşünce".into(),
-            "Asistan".into(),
+            "Assistant".into(),
         );
         assert_eq!(app.editing.as_ref().unwrap().target, user_target);
         assert_eq!(app.editing.as_ref().unwrap().buffer, "değişti");
@@ -849,7 +1321,7 @@ mod tests {
         assert_eq!(app.selected_session.as_deref(), Some("s1"));
         assert_eq!(app.editing.as_ref().unwrap().buffer, "değişti");
         assert!(
-            app.status.contains("Kaydedilmemiş"),
+            app.status.contains("unsaved changes"),
             "status: {}",
             app.status
         );
@@ -889,7 +1361,7 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
         assert!(!app.has_unsaved_changes());
 
@@ -910,7 +1382,7 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
         app.editing.as_mut().unwrap().buffer = "asenkron yeni".into();
 
@@ -954,7 +1426,7 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
         app.editing.as_mut().unwrap().buffer = "yeni".into();
 
@@ -962,7 +1434,7 @@ mod tests {
 
         assert!(!saved);
         assert!(app.status_is_error);
-        assert!(app.status.contains("meşgul"), "status: {}", app.status);
+        assert!(app.status.contains("busy"), "status: {}", app.status);
         assert_eq!(app.editing.as_ref().unwrap().buffer, "yeni");
         locker.execute_batch("ROLLBACK;").unwrap();
         app.cancel_edit();
@@ -979,11 +1451,7 @@ mod tests {
         app.select_session("s1");
 
         assert!(app.export_selected_to(&export_path));
-        assert!(
-            app.status.contains("Dışa aktarıldı"),
-            "status: {}",
-            app.status
-        );
+        assert!(app.status.contains("Exported"), "status: {}", app.status);
         let raw = std::fs::read_to_string(&export_path).unwrap();
         let mut payload: Value = serde_json::from_str(&raw).unwrap();
         payload["messages"][0]["text"] = serde_json::json!("dosyadan düzenlenmiş metin");
@@ -1000,11 +1468,7 @@ mod tests {
         assert_ne!(new_id, "s1");
         assert!(new_id.starts_with("ses_"));
         assert_eq!(app.sessions.len(), 2);
-        assert!(
-            app.status.contains("İçe aktarıldı"),
-            "status: {}",
-            app.status
-        );
+        assert!(app.status.contains("Imported"), "status: {}", app.status);
         assert!(!app.status_is_error, "status: {}", app.status);
         assert_eq!(app.messages.len(), 2);
         assert_eq!(app.messages[0].parts[0].text, "dosyadan düzenlenmiş metin");
@@ -1036,20 +1500,20 @@ mod tests {
                 message_id: "u1".into(),
             },
             "eski".into(),
-            "Kullanıcı".into(),
+            "User".into(),
         );
         app.editing.as_mut().unwrap().buffer = "değişti".into();
 
         assert!(!app.export_selected_to(&path));
         assert!(!path.exists());
         assert!(
-            app.status.contains("Kaydedilmemiş"),
+            app.status.contains("unsaved changes"),
             "status: {}",
             app.status
         );
         assert!(!app.import_from_path(&path));
         assert!(
-            app.status.contains("Kaydedilmemiş"),
+            app.status.contains("unsaved changes"),
             "status: {}",
             app.status
         );
@@ -1058,7 +1522,7 @@ mod tests {
         let missing = f.dir.path().join("yok.json");
         assert!(!app.import_from_path(&missing));
         assert!(
-            app.status.contains("Dosya okunamadı"),
+            app.status.contains("Could not read file"),
             "status: {}",
             app.status
         );
@@ -1066,7 +1530,7 @@ mod tests {
         std::fs::write(&bad, "{bozuk").unwrap();
         assert!(!app.import_from_path(&bad));
         assert!(
-            app.status.contains("Geçersiz JSON"),
+            app.status.contains("Invalid JSON"),
             "status: {}",
             app.status
         );

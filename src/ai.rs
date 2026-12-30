@@ -262,16 +262,24 @@ fn service_from_value(value: &Value) -> Result<Service, String> {
     let rest = endpoint
         .strip_prefix("http://")
         .ok_or_else(|| "OpenCode service is not using a secure local HTTP address.".to_string())?;
-    let host = rest
-        .split('/')
-        .next()
-        .unwrap_or(rest)
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = authority
         .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(rest);
-    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        return Err("OpenCode service is not at the expected local address.".to_string());
-    }
+        .ok_or_else(|| "OpenCode service address is invalid.".to_string())?;
+    let connect_host = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => host.to_string(),
+        Ok(ip) if ip.is_unspecified() => {
+            if ip.is_ipv6() {
+                "[::1]".into()
+            } else {
+                "127.0.0.1".into()
+            }
+        }
+        _ if host == "localhost" => "localhost".into(),
+        _ => return Err("OpenCode service is not at the expected local address.".to_string()),
+    };
+    let suffix = &rest[authority.len()..];
+    let endpoint = format!("http://{connect_host}:{port}{suffix}");
     let authorization = if let Some(password) = password {
         let username = value
             .get("username")
@@ -2446,6 +2454,22 @@ mod tests {
         assert!(std::fs::write(&path, r#"{"url":"https://evil.example","password":"x"}"#).is_ok());
         assert!(discover_service_at(&path).is_err());
         assert!(discover_service_at(&dir.path().join("missing.json")).is_err());
+    }
+
+    #[test]
+    fn service_discovery_accepts_wildcard_bind_and_connects_over_loopback() {
+        for (url, expected) in [
+            ("http://0.0.0.0:28894", "http://127.0.0.1:28894"),
+            ("http://0.0.0.0:28894/base/", "http://127.0.0.1:28894/base"),
+            ("http://[::]:28894", "http://[::1]:28894"),
+        ] {
+            let service = service_from_value(&json!({"url": url, "password": "secret"})).unwrap();
+            assert_eq!(service.endpoint, expected);
+            assert_eq!(service.authorization, "Basic b3BlbmNvZGU6c2VjcmV0");
+        }
+        for url in ["http://192.168.1.5:28894", "https://0.0.0.0:28894"] {
+            assert!(service_from_value(&json!({"url": url, "password": "secret"})).is_err());
+        }
     }
 
     #[test]

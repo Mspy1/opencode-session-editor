@@ -269,7 +269,47 @@ fn model_picker(ui: &mut egui::Ui, ai: &mut AiWorkspace, ctx: &egui::Context) {
                     }
                 });
             if let Some(model) = chosen {
-                ai.selected_model = Some(model);
+                ai.select_model(model);
+            }
+            if let Some(model) = ai.selected_model.clone()
+                && !model.variants.is_empty()
+            {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Variant").size(11.5).color(p.text_muted))
+                    .on_hover_text("Default leaves the choice to OpenCode.");
+                let default_label = match model.default_variant.as_deref() {
+                    Some(variant) => format!("Default ({})", variant_label(variant)),
+                    None => "Default".to_string(),
+                };
+                let current = ai.selected_variant.clone();
+                let selected_text = match current.as_deref() {
+                    Some(variant) => variant_label(variant),
+                    None => default_label.clone(),
+                };
+                let mut chosen_variant: Option<Option<String>> = None;
+                egui::ComboBox::from_id_salt("ai_variant_combo")
+                    .selected_text(RichText::new(selected_text).color(p.text_main))
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_none(), default_label)
+                            .clicked()
+                        {
+                            chosen_variant = Some(None);
+                        }
+                        for variant in &model.variants {
+                            let selected = current.as_deref() == Some(variant.as_str());
+                            if ui
+                                .selectable_label(selected, variant_label(variant))
+                                .clicked()
+                            {
+                                chosen_variant = Some(Some(variant.clone()));
+                            }
+                        }
+                    });
+                if let Some(variant) = chosen_variant {
+                    ai.selected_variant = variant;
+                }
             }
         }
     });
@@ -490,8 +530,14 @@ fn queue(ui: &mut egui::Ui, ai: &mut AiWorkspace, selected: &mut Option<(u64, us
                                     .strong()
                                     .color(p.text_muted),
                             );
+                            let model_name = match job.model.variant.as_deref() {
+                                Some(variant) => {
+                                    format!("{} · {}", job.model.name, variant_label(variant))
+                                }
+                                None => job.model.name.clone(),
+                            };
                             ui.label(
-                                RichText::new(truncate(&job.model.name, 28))
+                                RichText::new(truncate(&model_name, 28))
                                     .size(11.5)
                                     .strong()
                                     .color(p.text_main),
@@ -657,6 +703,20 @@ fn truncate(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+fn variant_label(variant: &str) -> String {
+    match variant {
+        "xhigh" => "Extra high".to_string(),
+        "none" => "None".to_string(),
+        _ => {
+            let mut chars = variant.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
 }
 
 fn small_button(ui: &mut egui::Ui, text: &str) -> bool {

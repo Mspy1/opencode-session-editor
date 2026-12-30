@@ -1607,12 +1607,17 @@ mod tests {
         app.open_ai_for(&TextTarget::UserMessage {
             message_id: "u1".into(),
         });
-        app.ai.models_error = Some("test modu".into());
-        app.ai.selected_model = Some(crate::ai::ModelChoice {
+        let model = crate::ai::ModelChoice {
             provider_id: "p".into(),
             model_id: "m".into(),
             name: "Deneme Modeli".into(),
-        });
+            variants: vec!["low".into(), "high".into(), "max".into()],
+            default_variant: Some("high".into()),
+            ..Default::default()
+        };
+        app.ai.models = vec![model.clone()];
+        app.ai.select_model(model);
+        app.ai.selected_variant = Some("max".into());
         app.ai.instruction = "kısalt".into();
         assert!(app.ai.visible);
         assert_eq!(app.ai.selected_count(), 1);
@@ -1648,6 +1653,8 @@ mod tests {
         assert!(labels.contains(&"Compose"));
         assert!(labels.contains(&"Queue"));
         assert!(labels.contains(&"Model"));
+        assert!(labels.contains(&"Variant"));
+        assert!(labels.contains(&"Max"));
         assert!(labels.contains(&"Texts to edit"));
         assert!(!labels.contains(&"Clear finished"));
     }

@@ -17,16 +17,30 @@ const AI_WORKSPACE_NAME: &str = "opencode-session-editor-ai-work";
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(240);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ModelChoice {
     pub provider_id: String,
     pub model_id: String,
     pub name: String,
+    pub variants: Vec<String>,
+    pub default_variant: Option<String>,
+    pub variant: Option<String>,
 }
 
 impl ModelChoice {
     pub fn label(&self) -> String {
-        format!("{} · {}", self.provider_id, self.name)
+        match self
+            .variant
+            .as_deref()
+            .filter(|variant| !variant.is_empty())
+        {
+            Some(variant) => format!("{} · {} · {variant}", self.provider_id, self.name),
+            None => format!("{} · {}", self.provider_id, self.name),
+        }
+    }
+
+    pub fn same_model(&self, other: &Self) -> bool {
+        self.provider_id == other.provider_id && self.model_id == other.model_id
     }
 }
 
@@ -514,10 +528,35 @@ fn parse_models(value: &Value) -> Result<Vec<ModelChoice>, String> {
             if provider_id.is_empty() || model_id.is_empty() {
                 return None;
             }
+            let mut variants = Vec::new();
+            if let Some(items) = m.get("variants").and_then(Value::as_array) {
+                for item in items {
+                    let id = item
+                        .as_str()
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty());
+                    if let Some(id) = id
+                        && !variants.iter().any(|existing| existing == id)
+                    {
+                        variants.push(id.to_string());
+                    }
+                }
+            }
+            let default_variant = m
+                .pointer("/experimental/defaultVariant")
+                .and_then(Value::as_str)
+                .or_else(|| m.get("defaultVariant").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|variant| variants.iter().any(|id| id == variant))
+                .map(str::to_string);
             Some(ModelChoice {
                 provider_id,
                 model_id,
                 name,
+                variants,
+                default_variant,
+                variant: None,
             })
         })
         .collect();
@@ -1549,6 +1588,18 @@ pub fn run_edit(req: &GenerateRequest, cancel: Arc<AtomicBool>) -> Result<Vec<Ed
     })
 }
 
+fn model_ref(model: &ModelChoice) -> Value {
+    let mut value = json!({"id": model.model_id, "providerID": model.provider_id});
+    if let Some(variant) = model
+        .variant
+        .as_deref()
+        .filter(|variant| !variant.is_empty())
+    {
+        value["variant"] = json!(variant);
+    }
+    value
+}
+
 fn fresh_session(
     service: &Service,
     directory: &str,
@@ -1563,7 +1614,7 @@ fn fresh_session(
         Some(&json!({
             "title": "OpenCode Editor · AI edit",
             "agent": "build",
-            "model": {"id": req.model.model_id, "providerID": req.model.provider_id},
+            "model": model_ref(&req.model),
             "location": {"directory": directory},
             "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
             "metadata": {"openCodeSessionEditor": {"purpose": "ai-text-edit"}}
@@ -1828,6 +1879,7 @@ pub struct AiWorkspace {
     pub models_error: Option<String>,
     pub model_search: String,
     pub selected_model: Option<ModelChoice>,
+    pub selected_variant: Option<String>,
     pub targets: Vec<TargetSpec>,
     pub target_session: Option<String>,
     pub selected_targets: HashSet<String>,
@@ -1855,6 +1907,7 @@ impl AiWorkspace {
             models_error: None,
             model_search: String::new(),
             selected_model: None,
+            selected_variant: None,
             targets: Vec::new(),
             target_session: None,
             selected_targets: HashSet::new(),
@@ -1950,10 +2003,14 @@ impl AiWorkspace {
         if self.target_session.as_deref() != Some(session_id) {
             return Err("The target session changed; select the texts again.".to_string());
         }
-        let model = self
+        let mut model = self
             .selected_model
             .clone()
             .ok_or_else(|| "Select a model first.".to_string())?;
+        model.variant = self
+            .selected_variant
+            .clone()
+            .filter(|variant| model.variants.iter().any(|id| id == variant));
         if self.instruction.trim().is_empty() {
             return Err("Enter an editing instruction.".to_string());
         }
@@ -2015,7 +2072,13 @@ impl AiWorkspace {
     }
 
     pub fn retry(&mut self, job_id: u64) {
-        let chosen_model = self.selected_model.clone();
+        let chosen_model = self.selected_model.clone().map(|mut model| {
+            model.variant = self
+                .selected_variant
+                .clone()
+                .filter(|variant| model.variants.iter().any(|id| id == variant));
+            model
+        });
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id)
             && matches!(job.stage, JobStage::Failed(_) | JobStage::Conflict)
         {
@@ -2089,14 +2152,33 @@ impl AiWorkspace {
         }
     }
 
+    pub fn select_model(&mut self, model: ModelChoice) {
+        if self
+            .selected_model
+            .as_ref()
+            .is_some_and(|current| !current.same_model(&model))
+        {
+            self.selected_variant = None;
+        }
+        self.selected_model = Some(model);
+    }
+
     fn choose_selected_model(&mut self, models: &[ModelChoice]) {
         if let Some(current) = &self.selected_model
-            && models.iter().any(|m| m == current)
+            && let Some(found) = models.iter().find(|model| model.same_model(current))
         {
+            if self
+                .selected_variant
+                .as_deref()
+                .is_some_and(|variant| !found.variants.iter().any(|id| id == variant))
+            {
+                self.selected_variant = None;
+            }
             return;
         }
         // Never silently choose a paid provider: the user explicitly picks the model.
         self.selected_model = None;
+        self.selected_variant = None;
     }
 
     pub fn tick(&mut self, db_path: &Path, ctx: &egui::Context, can_apply: bool) -> AiTick {
@@ -2380,12 +2462,53 @@ mod tests {
     }
 
     #[test]
+    fn model_parser_reads_variant_ids_and_default_without_variant_settings() {
+        let value = json!({"data":[{
+            "id":"m","modelID":"m","providerID":"p","name":"Model","enabled":true,
+            "experimental":{"defaultVariant":"high"},
+            "variants":[
+                {"id":"low","settings":{"reasoningEffort":"low"}},
+                {"id":"high","settings":{"reasoningEffort":"high","apiKey":"SECRET"},"body":{"token":"SECRET"}},
+                {"id":"high"},
+                {"id":"  "},
+                "max",
+                {"id":42}
+            ]
+        }]});
+        let models = parse_models(&value).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].variants, ["low", "high", "max"]);
+        assert_eq!(models[0].default_variant.as_deref(), Some("high"));
+        assert_eq!(models[0].variant, None);
+        assert!(!format!("{:?}", models).contains("SECRET"));
+    }
+
+    #[test]
+    fn model_reference_and_label_include_variant_only_when_selected() {
+        let mut model = ModelChoice {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            name: "M".into(),
+            ..Default::default()
+        };
+        assert_eq!(model_ref(&model), json!({"id": "m", "providerID": "p"}));
+        assert_eq!(model.label(), "p · M");
+        model.variant = Some("max".into());
+        assert_eq!(
+            model_ref(&model),
+            json!({"id": "m", "providerID": "p", "variant": "max"})
+        );
+        assert_eq!(model.label(), "p · M · max");
+    }
+
+    #[test]
     fn prompt_only_contains_selected_texts_and_denies_tools() {
         let req = GenerateRequest {
             model: ModelChoice {
                 provider_id: "p".into(),
                 model_id: "m".into(),
                 name: "M".into(),
+                ..Default::default()
             },
             instruction: "daha kısa yaz".into(),
             targets: targets(),
@@ -2518,6 +2641,7 @@ mod tests {
                 provider_id: "local".into(),
                 model_id: "test".into(),
                 name: "test".into(),
+                ..Default::default()
             },
             instruction: "Fix typos".into(),
             targets: targets(),
@@ -2567,6 +2691,7 @@ mod tests {
                 provider_id: "local".into(),
                 model_id: "test".into(),
                 name: "test".into(),
+                ..Default::default()
             },
             instruction: "Fix typos".into(),
             targets: targets(),
@@ -2600,6 +2725,7 @@ mod tests {
                 provider_id: "local".into(),
                 model_id: "test".into(),
                 name: "test".into(),
+                ..Default::default()
             },
             instruction: "Edit only the second line".into(),
             targets: targets()[..1].to_vec(),
@@ -2736,6 +2862,7 @@ mod tests {
             provider_id: "p".into(),
             model_id: "m".into(),
             name: "M".into(),
+            ..Default::default()
         });
         assert!(ai.enqueue("s1").unwrap_err().contains("instruction"));
         ai.instruction = "kısalt".into();
@@ -2748,6 +2875,72 @@ mod tests {
         assert_eq!(ai.jobs[0].stage, JobStage::Cancelled);
         ai.remove(id);
         assert!(ai.jobs.is_empty());
+    }
+
+    #[test]
+    fn variant_defaults_to_model_choice_and_selected_variant_applies_to_jobs_and_retries() {
+        let mut ai = AiWorkspace::new();
+        let msgs = vec![MessageItem {
+            id: "u1".into(),
+            seq: 1,
+            role: "user".into(),
+            created_ms: 0,
+            parts: vec![crate::model::PartItem {
+                ordinal: -1,
+                kind: "text".into(),
+                editable: true,
+                text: "eski".into(),
+            }],
+        }];
+        ai.load_targets("s1", &msgs);
+        ai.instruction = "kisalt".into();
+        ai.selected_targets.insert("user:u1".into());
+        let model = ModelChoice {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            name: "M".into(),
+            variants: vec!["low".into(), "high".into(), "max".into()],
+            default_variant: Some("high".into()),
+            ..Default::default()
+        };
+        ai.select_model(model.clone());
+        ai.selected_variant = Some("max".into());
+        ai.select_model(model.clone());
+        assert_eq!(ai.selected_variant.as_deref(), Some("max"));
+        let first = ai.enqueue("s1").unwrap();
+        assert_eq!(ai.jobs[0].model.variant.as_deref(), Some("max"));
+        assert_eq!(ai.jobs[0].model.label(), "p · M · max");
+
+        ai.selected_variant = None;
+        ai.jobs[0].stage = JobStage::Failed("failed".into());
+        ai.retry(first);
+        assert_eq!(ai.jobs[0].model.variant, None);
+        assert_eq!(ai.jobs[0].stage, JobStage::Queued);
+
+        ai.jobs[0].stage = JobStage::Failed("failed".into());
+        ai.selected_variant = Some("low".into());
+        ai.retry(first);
+        assert_eq!(ai.jobs[0].model.variant.as_deref(), Some("low"));
+
+        ai.choose_selected_model(&[ModelChoice {
+            variants: vec!["low".into()],
+            ..model.clone()
+        }]);
+        assert_eq!(ai.selected_variant.as_deref(), Some("low"));
+        ai.choose_selected_model(&[ModelChoice {
+            variants: vec!["high".into()],
+            ..model.clone()
+        }]);
+        assert_eq!(ai.selected_variant, None);
+
+        let other = ModelChoice {
+            model_id: "other".into(),
+            variants: vec!["low".into()],
+            ..model
+        };
+        ai.selected_variant = Some("high".into());
+        ai.select_model(other);
+        assert_eq!(ai.selected_variant, None);
     }
 
     fn seeded_db() -> crate::test_support::TestDb {
@@ -2971,6 +3164,7 @@ mod tests {
                 provider_id: "p".into(),
                 model_id: "m".into(),
                 name: "M".into(),
+                ..Default::default()
             },
             instruction: "kısalt".into(),
             targets: targets(),
@@ -2999,6 +3193,7 @@ mod tests {
             provider_id: "p".into(),
             model_id: "m".into(),
             name: "M".into(),
+            ..Default::default()
         });
         ai.instruction = "kısalt".into();
         ai.auto_apply = true;

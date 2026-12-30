@@ -4,7 +4,7 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 
 ![OpenCode Session Editor icon](assets/icon.png)
 
-## 2.0 quick start
+## Quick start
 
 | Action | Shortcut or control |
 | --- | --- |
@@ -13,6 +13,7 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 | Save a manual edit | **Ctrl+S** |
 | Reload from disk | **F5** |
 | Close search or a preview | **Esc** |
+| Choose model thinking level | **Model → Variant** (defaults to OpenCode's choice) |
 | Compare and restore an earlier message | **Edit → History → Use as draft** |
 | Save a readable transcript | **Transfer → Export Markdown** |
 | Create a full SQLite backup | **Transfer → Back up database** |
@@ -124,7 +125,7 @@ Long lists render only cards near the viewport. The selected session's full titl
 ### AI editing with OpenCode
 
 1. Click **Edit with OpenCode** below a user message, assistant response, or Thinking text. The right panel turns into the AI workspace without opening a separate window and marks the text you clicked.
-2. In the **Model** section, choose an enabled chat model from OpenCode's local service. The app never chooses a model for you and does not automatically start a paid provider. Model pricing and usage quotas belong to your OpenCode/provider account. If a model hits its free quota, the panel shows a clear error; choose another model and click **Retry with selected model**.
+2. In the **Model** section, choose an enabled chat model from OpenCode's local service. The app never chooses a model for you and does not automatically start a paid provider. If the selected model reports variants, the **Variant** menu lists them (for example Low, High, Max). **Default** is selected initially and leaves the choice to OpenCode; picking a variant sends it explicitly when the helper session is created for new jobs and retries. Changing the model returns the variant to **Default**. Model pricing and usage quotas belong to your OpenCode/provider account. If a model hits its free quota, the panel shows a clear error; choose another model and click **Retry with selected model**.
 3. In the **Texts to edit** section, mark one or more texts from the same session. Tool, system, compaction, and status records are not listed. Enter the instruction in **Instruction** (for example, "Make it shorter and clearer; keep the technical details."). If **Apply automatically when ready** is enabled, the suggestion is validated and applied; otherwise the job waits in **Ready for review** until you approve it with **Apply**.
 4. The **Queue** tab runs jobs one at a time. If OpenCode is writing to the target session or the database is locked, the app does not fail and give up; it keeps the job in **Waiting to apply** and retries at short intervals. If you selected another message, only that message's target is touched; unselected messages are unchanged.
 5. Before writing, each target's text is compared with the content from when the agent started. If OpenCode or you changed a target in the meantime, an old suggestion is never written over newer content: in automatic mode it is regenerated up to twice from the latest text, and if the result still conflicts the job stops as a **Conflict**. In manual mode, click **Retry** to regenerate it from the current content. All targets are written in one SQLite transaction with a lightweight undo record per text; if anything fails, none are written.
@@ -160,7 +161,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-118 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
+121 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 

@@ -4,6 +4,34 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 
 ![OpenCode Session Editor icon](assets/icon.png)
 
+## 2.0 quick start
+
+| Action | Shortcut or control |
+| --- | --- |
+| Search message content across sessions | **Ctrl+K** or **Search all** (**Find** in narrow windows) |
+| Focus the current message filter, or the session filter on the welcome screen | **Ctrl+F** |
+| Save a manual edit | **Ctrl+S** |
+| Reload from disk | **F5** |
+| Close search or a preview | **Esc** |
+| Compare and restore an earlier message | **Edit → History → Use as draft** |
+| Save a readable transcript | **Transfer → Export Markdown** |
+| Create a full SQLite backup | **Transfer → Back up database** |
+
+### Search, review and recover
+
+Search uses a separate read-only connection and waits 280 ms after typing. Results include user messages, assistant replies and compaction summaries. Enable **Include thinking** to search reasoning. Tool records are excluded. The editor shows up to 100 matching parts, starting with the most recently updated sessions. Use the arrow keys and Enter, or click a result, to open its session filtered by message ID. **Clear** returns to the full conversation. Search scans local data without installing a database index; uncommon phrases can take longer in large archives.
+
+**History** reads up to 50 previous values for the current message or part from the last 16 MiB of the adjacent undo log. These are snapshots taken before editor writes; they can include repeated values or an attempted save that rolled back. OpenCode writes outside the editor do not create history entries. The comparison highlights words that would be removed or added. **Copy version** leaves your draft intact. **Use as draft** requires a clean editor. Review the restored text and press **Save** to commit it.
+
+When closing the window, the editor warns about unsaved text and pending AI jobs. It blocks a normal close while saving, applying edits or transferring files. Drafts are held in memory; force-quitting or losing power can still discard them.
+
+### Files and privacy
+
+- Markdown includes the session title and nonempty user and assistant text. It omits separate reasoning, tools, IDs, paths from metadata and system records. The message text itself can still contain secrets, links or embedded Markdown. Review it before sharing. Use JSON for re-import.
+- Choose a **new file name** for exports. JSON and Markdown are written to a temporary file in the destination directory, flushed and published without replacing an existing file. JSON export reports malformed records. Full imports reject malformed chat content.
+- Full backups are stored beside the active database. The editor runs SQLite `quick_check` on each backup before proceeding with a destructive transfer or import. **About** shows the most recent successful backup path for this run. Backups and history contain private data.
+- If the configured database cannot be opened, use **Retry** or **Choose database**. The selected file must have a compatible session schema. This choice lasts only for the current run.
+
 ## Features
 
 - Lists all OpenCode sessions with title, directory, and last update time; searches title, directory, or ID.
@@ -19,6 +47,16 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 - Switching sessions, opening another text, or clicking **Refresh** is blocked while there are unsaved changes; click **Save** or **Cancel** first.
 - **Export...** writes the selected session in OpenCode's session transfer shape (`info` + `messages`) to a readable JSON file. Text is plain text in the file and can be edited with any text editor.
 - **Import...** adds a JSON file as a new session: it generates new `ses_...` and `msg_...` IDs, preserves message/part order and types, creates a missing project, and leaves existing sessions untouched. A full database backup is taken before importing. Compaction summaries are stored with a `summary` field in the exported file and can be edited before importing. OpenCode API's `{"data": {...}}` envelope is also accepted.
+
+## Live sync
+
+Start the editor alongside OpenCode. With a local database open, the toolbar shows **Live** after the first successful sync. New, renamed and deleted sessions appear automatically. Open a conversation once to follow committed messages, assistant text, thinking and status updates. The current selection and search stay in place. The message pane follows the bottom only when already there.
+
+The editor checks SQLite's `data_version` every 500 ms on a read-only background connection. Unchanged checks skip full reads. Each detected change refreshes the session list and the open conversation in a single read transaction. A busy database triggers an automatic retry. Large histories and locks can increase latency. Text still buffered in OpenCode appears when OpenCode commits it. No API key, server, or specific OpenCode version is required for sync.
+
+**Conflicts:** If another writer changes the text you are editing, the editor keeps your draft and blocks stale saves. Choose **Review conflict** to compare the latest text with your draft. **Keep my draft** updates the comparison baseline only. Review your text and click **Save** separately. A second change invalidates that comparison. Deleting the session also preserves unsaved text. **Refresh** remains available for a manual reload and may be required before **Export and delete** because live previews omit some tool metadata.
+
+Live sync reads the configured database into this editor. It does not refresh the OpenCode TUI, synchronize between computers or change the database schema. Restart the editor after replacing the database file. See the [implementation plan](docs/superpowers/plans/2026-12-29-live-sync.md) in the source repository.
 
 ## Database location
 
@@ -39,7 +77,7 @@ cargo run --release
 
 Ready-to-run executable: `target\release\opencode-editor.exe`.
 
-**Portable version (no installation required):** `dist\opencode-editor-portable-1.7.1\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-1.7.1.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
+**Portable version (no installation required):** `dist\opencode-editor-portable-2.0.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.0.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
 
 To try another database file:
 
@@ -48,11 +86,13 @@ $env:OPENCODE_DB = "C:\path\opencode.db"
 .\target\release\opencode-editor.exe
 ```
 
-To rebuild the portable version from scratch:
+To build the EXE and verify the versioned Windows ZIP, run this from the repository root with Python 3.11 or later:
 
 ```powershell
-cargo build --release
+python tools/package.py
 ```
+
+The script reads the version from `Cargo.toml` and verifies both packaged files against their SHA-256 hashes. Only the executable and this guide enter the archive, even if a local database is next to the EXE.
 
 To rebuild the generated icon assets (`assets/icon.png`, `assets/icon.ico`, `assets/icon-512.png`):
 
@@ -61,6 +101,8 @@ node tools/make-icon.cjs
 ```
 
 ## Usage
+
+Use **Dark mode** or **Light mode** in the toolbar to switch without closing the current edit. The preference is saved in %LOCALAPPDATA%/OpenCodeSessionEditor/theme.
 
 The reading view keeps the conversation and session list visible. **Open latest session** opens the most recently updated session. **Edit** and **Edit with OpenCode** open a contextual panel on the right. Below 1,100 logical pixels the session list temporarily hides while that panel is open. Save, cancel or close the panel to return to the session list.
 
@@ -104,7 +146,7 @@ Important notes:
 
 **About → Graphics** reports the active DirectX 12 renderer. The operating system selects the GPU, including high-performance GPUs such as NVIDIA RTX. The editor uses the GPU for drawing; SQLite, search and UI layout run on the CPU. Model inference runs through the selected provider. DirectX 12 avoids the first-frame OpenGL stall observed on some Windows hybrid-GPU systems.
 
-Opening a session from the list uses a background reader. Rapid clicks coalesce, and stale reads are discarded. The reader loads messages and assistant parts in at most two queries. Session and message filters and assistant groups are cached. Only visible AI selection rows build previews, and the editor releases the selection list when the panel closes. Queued jobs keep their own snapshots.
+Opening a session from the list uses a background reader. Rapid clicks coalesce, and stale reads are discarded. The reader loads messages and assistant parts in at most two queries. Session and message filters and assistant groups are cached. A cumulative height index locates visible message groups without scanning the entire history on each frame. Show Changes shares the active formatted preview across frames and refreshes it on theme changes. Only visible AI selection rows build previews, and the editor releases the selection list when the panel closes. Queued jobs keep their own snapshots.
 
 To reproduce the synthetic database and UI measurements (CPU time, excluding frame presentation):
 
@@ -118,7 +160,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-92 unit tests plus 4 optional live model tests (`#[ignore]`: forced recovery, a five-message patch and a natural rewrite with `local/qwen4`, one connection/error-reading check with a free cloud model). They cover temporary-database session listing/search (including Turkish I/ı), message loading and search, AI prompt/JSON validation, tolerant recovery from malformed model JSON (prose with braces, raw newlines/control characters, unescaped quotes, trailing commas, and bare edit arrays), provider error messages, the local HTTP/chunked response parser, the prompt → message polling flow without an experimental wait endpoint, queue waiting on a locked database, atomic multi-target writes and conflict/retry handling, instruction-leak prevention and meta lead-in rejection, editing user text, assistant `text`/`reasoning` parts, and compaction summaries, preserving other JSON fields, lightweight undo records, rejecting read-only targets, skipping corrupt JSON/column rows, friendly error mapping, wait/failure behavior on a locked database, background saving, full backups (collision-free names), unsaved-change protection, export/import (new IDs, project creation/reuse, edited texts and compaction summaries, invalid file rejection), and the app state machine.
+118 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 
@@ -126,4 +168,4 @@ cargo test
 - Wait for an active response to finish and refresh the session before deleting. **Append to end** adds messages at the end with new IDs; if new messages arrived in between, the old order changes.
 - User text, assistant `text` and `reasoning` parts, and compaction summaries are editable.
 - Only local databases are supported. The AI feature requires OpenCode's local service to be running and the selected model's provider to be reachable. The app does not lock itself to a specific OpenCode version, but if OpenCode fully changes basic API contracts such as session creation or prompting, adaptation may be needed. If the local service moves to HTTPS, this client cannot connect. Closing the app stops the queue and any in-flight request.
-- The UI may pause briefly during full backup and transfer on large databases.
+- Large transfers and backups run on a worker. A progress screen temporarily blocks editing and live updates until the job finishes. Keep the app open.

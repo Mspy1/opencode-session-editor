@@ -4,7 +4,10 @@ mod ai;
 mod ai_ui;
 mod app;
 mod db;
+mod files;
+mod library;
 mod model;
+mod sync;
 #[cfg(test)]
 mod test_support;
 mod theme;
@@ -15,17 +18,17 @@ use app::EditorApp;
 use std::path::PathBuf;
 
 fn default_db_path() -> PathBuf {
-    if let Ok(path) = std::env::var("OPENCODE_DB") {
-        if !path.trim().is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Ok(path) = std::env::var("OPENCODE_DB")
+        && !path.trim().is_empty()
+    {
+        return PathBuf::from(path);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sidecar = dir.join("opencode.db");
-            if sidecar.is_file() {
-                return sidecar;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sidecar = dir.join("opencode.db");
+        if sidecar.is_file() {
+            return sidecar;
         }
     }
     let home = std::env::var("USERPROFILE")
@@ -81,6 +84,7 @@ fn main() -> eframe::Result {
         "OpenCode Session Editor",
         options,
         Box::new(move |cc| {
+            app.start_sync(&cc.egui_ctx);
             if let Some(render_state) = &cc.wgpu_render_state {
                 let gpu = &render_state.adapter.get_info();
                 app.renderer = format!("{:?} · {}", gpu.backend, gpu.name);
@@ -90,7 +94,12 @@ fn main() -> eframe::Result {
                         .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
                 }
             }
-            ui::apply_theme(&cc.egui_ctx);
+            app.theme_path = theme::settings_path();
+            if app.theme_path.as_deref().is_some_and(theme::load_dark) {
+                ui::set_theme(&cc.egui_ctx, true);
+            } else {
+                ui::apply_theme(&cc.egui_ctx);
+            }
             let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
                 [icon.width as usize, icon.height as usize],
                 &icon.rgba,

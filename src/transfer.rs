@@ -80,10 +80,10 @@ pub fn export_session_json(conn: &Connection, session_id: &str) -> Result<Value,
                     time.insert("archived".to_string(), json!(value));
                 }
                 info.insert("time".to_string(), Value::Object(time));
-                if let Some(title) = title {
-                    if !title.is_empty() {
-                        info.insert("title".to_string(), Value::String(title));
-                    }
+                if let Some(title) = title
+                    && !title.is_empty()
+                {
+                    info.insert("title".to_string(), Value::String(title));
                 }
                 info.insert("location".to_string(), json!({"directory": directory}));
                 Ok(Value::Object(info))
@@ -94,7 +94,10 @@ pub fn export_session_json(conn: &Connection, session_id: &str) -> Result<Value,
         .ok_or_else(|| "Session not found.".to_string())?;
 
     let messages = export_messages(conn, session_id, None)?;
-    Ok(json!({"info": info, "messages": messages}))
+    Ok(Value::Object(Map::from_iter([
+        ("info".into(), info),
+        ("messages".into(), Value::Array(messages)),
+    ])))
 }
 
 pub const TAIL_FORMAT: &str = "opencode-tail-v1";
@@ -111,7 +114,10 @@ pub fn export_tail_json(
     if messages.is_empty() {
         return Err("There are no chat messages to export.".into());
     }
-    Ok(json!({"format":TAIL_FORMAT,"messages":messages}))
+    Ok(Value::Object(Map::from_iter([
+        ("format".into(), Value::from(TAIL_FORMAT)),
+        ("messages".into(), Value::Array(messages)),
+    ])))
 }
 
 fn export_messages(
@@ -144,17 +150,14 @@ fn export_messages(
 
     let mut messages = Vec::new();
     for row in rows {
-        let Ok((id, mtype, raw)) = row else {
-            continue;
-        };
-        let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(obj) = data.as_object_mut() else {
-            continue;
-        };
+        let (id, mtype, raw) = row.map_err(|e| friendly_error(&e))?;
+        let mut data = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| "Invalid message JSON. Export stopped.")?;
+        let obj = data
+            .as_object_mut()
+            .ok_or("Invalid message record. Export stopped.")?;
         if mtype == "assistant" {
-            let parts = load_part_values(conn, &id)?;
+            let parts = load_part_values(conn, session_id, &id)?;
             obj.insert("content".to_string(), Value::Array(parts));
         }
         if count.is_some() {
@@ -174,23 +177,28 @@ fn export_messages(
     Ok(messages)
 }
 
-fn load_part_values(conn: &Connection, message_id: &str) -> Result<Vec<Value>, String> {
+fn load_part_values(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+) -> Result<Vec<Value>, String> {
     let mut stmt = conn
-        .prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC")
+        .prepare_cached("SELECT data FROM session_part WHERE message_id = ?1 AND session_id=?2 ORDER BY ordinal ASC")
         .map_err(|e| friendly_error(&e))?;
     let rows = stmt
-        .query_map(params![message_id], |row| row.get::<_, String>(0))
+        .query_map(params![message_id, session_id], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(|e| friendly_error(&e))?;
     let mut parts = Vec::new();
     for row in rows {
-        let Ok(raw) = row else {
-            continue;
-        };
-        if let Ok(part) = serde_json::from_str::<Value>(&raw) {
-            if part.is_object() {
-                parts.push(part);
-            }
+        let raw = row.map_err(|e| friendly_error(&e))?;
+        let part = serde_json::from_str::<Value>(&raw)
+            .map_err(|_| "Invalid part JSON. Export stopped.")?;
+        if !part.is_object() {
+            return Err("Invalid message part. Export stopped.".into());
         }
+        parts.push(part);
     }
     Ok(parts)
 }
@@ -224,8 +232,13 @@ pub fn import_session_json(
         let Some(obj) = message.as_object() else {
             return Err("Invalid session file: message record is not an object.".to_string());
         };
-        if obj.get("type").and_then(Value::as_str).is_none() {
-            return Err("Invalid session file: message type is missing.".to_string());
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Invalid session file: message type is missing.")?;
+        if matches!(kind, "user" | "assistant") && !valid_chat(message) {
+            return Err("Invalid session file: malformed chat message or content.".into());
         }
     }
 
@@ -361,6 +374,21 @@ pub fn import_session_json(
     })
 }
 
+fn valid_chat(msg: &Value) -> bool {
+    match msg["type"].as_str() {
+        Some("user") => msg["text"].is_string(),
+        Some("assistant") => msg["content"].as_array().is_some_and(|parts| {
+            parts.iter().all(|p| {
+                p["type"].as_str().is_some_and(|kind| {
+                    !kind.trim().is_empty()
+                        && (!matches!(kind, "reasoning" | "text") || p["text"].is_string())
+                })
+            })
+        }),
+        _ => false,
+    }
+}
+
 fn validated_tail(payload: &Value) -> Result<&[Value], String> {
     if payload["format"] != TAIL_FORMAT {
         return Err("Select a recent-messages file.".into());
@@ -370,18 +398,7 @@ fn validated_tail(payload: &Value) -> Result<&[Value], String> {
         .filter(|m| !m.is_empty())
         .ok_or("Message list is empty or invalid.")?;
     for msg in messages {
-        let valid = match msg["type"].as_str() {
-            Some("user") => msg["text"].is_string(),
-            Some("assistant") => msg["content"].as_array().is_some_and(|parts| {
-                parts.iter().all(|p| {
-                    p["type"].as_str().is_some_and(|kind| {
-                        !kind.is_empty()
-                            && (!matches!(kind, "reasoning" | "text") || p["text"].is_string())
-                    })
-                })
-            }),
-            _ => false,
-        };
+        let valid = valid_chat(msg);
         if !valid {
             return Err("Invalid chat message or message part.".into());
         }
@@ -584,45 +601,45 @@ fn insert_messages(
         )
         .map_err(|e| friendly_error(&e))?;
 
-        if mtype == "assistant" {
-            if let Some(parts) = content.as_ref().and_then(Value::as_array) {
-                for (ordinal, part) in parts.iter().enumerate() {
-                    let Some(part_obj) = part.as_object() else {
-                        continue;
-                    };
-                    let part_type = part_obj
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("text");
-                    let call_id = part_obj
-                        .get("callID")
-                        .or_else(|| part_obj.get("call_id"))
-                        .or_else(|| part_obj.get("id"))
-                        .and_then(Value::as_str);
-                    let part_created = part
-                        .pointer("/time/created")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(message_created);
-                    let part_updated = part
-                        .pointer("/time/completed")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(part_created);
-                    tx.execute(
-                        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, \
+        if mtype == "assistant"
+            && let Some(parts) = content.as_ref().and_then(Value::as_array)
+        {
+            for (ordinal, part) in parts.iter().enumerate() {
+                let Some(part_obj) = part.as_object() else {
+                    continue;
+                };
+                let part_type = part_obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text");
+                let call_id = part_obj
+                    .get("callID")
+                    .or_else(|| part_obj.get("call_id"))
+                    .or_else(|| part_obj.get("id"))
+                    .and_then(Value::as_str);
+                let part_created = part
+                    .pointer("/time/created")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(message_created);
+                let part_updated = part
+                    .pointer("/time/completed")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(part_created);
+                tx.execute(
+                    "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, \
                          time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        params![
-                            message_id,
-                            session_id,
-                            ordinal as i64,
-                            part_type,
-                            call_id,
-                            part_created,
-                            part_updated,
-                            part.to_string()
-                        ],
-                    )
-                    .map_err(|e| friendly_error(&e))?;
-                }
+                    params![
+                        message_id,
+                        session_id,
+                        ordinal as i64,
+                        part_type,
+                        call_id,
+                        part_created,
+                        part_updated,
+                        part.to_string()
+                    ],
+                )
+                .map_err(|e| friendly_error(&e))?;
             }
         }
     }
@@ -764,6 +781,38 @@ mod tests {
         )
         .unwrap();
         "s1"
+    }
+
+    #[test]
+    fn damaged_data_cannot_silently_disappear_from_an_export() {
+        let f = full_fixture();
+        seed_session(&f.conn);
+        f.conn
+            .execute_batch("UPDATE session_part SET data='broken' WHERE ordinal=1")
+            .unwrap();
+        assert!(export_session_json(&f.conn, "s1").is_err());
+        assert!(export_tail_json(&f.conn, "s1", 2).is_err());
+        f.conn
+            .execute_batch(
+                "DELETE FROM session_part;UPDATE session_message SET data='[]' WHERE type='user'",
+            )
+            .unwrap();
+        assert!(export_session_json(&f.conn, "s1").is_err());
+    }
+
+    #[test]
+    fn export_does_not_mix_parts_from_another_session() {
+        let f = full_fixture();
+        seed_session(&f.conn);
+        add_session(&f.conn, "s2", "p1", "Other", "C:/x", 1);
+        f.conn
+            .execute(
+                "UPDATE session_part SET session_id='s2' WHERE ordinal=0",
+                [],
+            )
+            .unwrap();
+        let data = export_session_json(&f.conn, "s1").unwrap();
+        assert!(!data.to_string().contains("düşünce"));
     }
 
     #[test]
@@ -1007,6 +1056,10 @@ mod tests {
         let f = full_fixture();
         seed_session(&f.conn);
         let bad_inputs = [
+            json!({"info":{},"messages":[{"type":"assistant","content":[null]}]}),
+            json!({"info":{},"messages":[{"type":"assistant","content":"bad"}]}),
+            json!({"info":{},"messages":[{"type":"assistant","content":[{"type":"text","text":123}]}]}),
+            json!({"info":{},"messages":[{"type":"user","text":null}]}),
             json!(null),
             json!({}),
             json!({"info": {}, "messages": "dizi değil"}),

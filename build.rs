@@ -8,14 +8,14 @@ fn find_rc() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Ok(output) = Command::new("where").arg("rc.exe").output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
-                let path = PathBuf::from(line);
-                if path.is_file() {
-                    return Some(path);
-                }
+    if let Ok(output) = Command::new("where").arg("rc.exe").output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+            let path = PathBuf::from(line);
+            if path.is_file() {
+                return Some(path);
             }
         }
     }

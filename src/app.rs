@@ -1,15 +1,14 @@
-use crate::db::{
-    backup_database, fold_turkish, friendly_error, list_sessions, load_messages,
-    unique_backup_path, update_text_with_undo,
-};
+use crate::db::{fold_turkish, friendly_error, list_sessions, load_messages, save_draft};
+use crate::files::{FileTask, Outcome};
 use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
-use crate::transfer::{
-    TAIL_FORMAT, append_tail_json, export_session_json, export_tail_json, import_session_json,
-};
+use crate::sync::{Command, Event, LiveSync, Snapshot};
 use eframe::egui;
 use rusqlite::Connection;
+#[cfg(test)]
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -33,7 +32,21 @@ struct PendingLoad {
     result: Receiver<Result<Vec<MessageItem>, String>>,
 }
 
+struct FileResult {
+    conn: Connection,
+    outcome: Result<Outcome, String>,
+    backup: Option<PathBuf>,
+}
+
 pub struct EditorApp {
+    pub dialog: Option<crate::library::Dialog>,
+    live: Option<LiveSync>,
+    revision: u64,
+    sync_inflight: Option<u64>,
+    pub sync_ready: bool,
+    pub sync_error: Option<String>,
+    pub draft_conflict: bool,
+    pub theme_path: Option<PathBuf>,
     pending_load: Option<PendingLoad>,
     pub conn: Option<Connection>,
     pub db_path: PathBuf,
@@ -42,10 +55,14 @@ pub struct EditorApp {
     pub selected_session: Option<String>,
     pub messages: Vec<MessageItem>,
     pub editing: Option<EditState>,
+    pub edit_generation: u64,
     pub message_search: String,
     pub status: String,
     pub status_is_error: bool,
-    pub backup_done: bool,
+    pub last_backup: Option<PathBuf>,
+    file_result: Option<Receiver<FileResult>>,
+    pub confirm_close: bool,
+    pub allow_close: bool,
     pub startup_error: Option<String>,
     pub show_about: bool,
     pub renderer: String,
@@ -54,7 +71,7 @@ pub struct EditorApp {
     pub(crate) pending_scroll_to_bottom: bool,
     pub(crate) tail_count: usize,
     loaded_version: Option<i64>,
-    pub(crate) heights: Vec<f32>,
+    pub(crate) heights: HeightIndex,
     matches: Option<(String, std::sync::Arc<[usize]>)>,
     session_matches: Option<(String, Arc<[usize]>)>,
     pub(crate) groups: Arc<[(usize, usize)]>,
@@ -64,8 +81,59 @@ pub struct EditorApp {
 
 impl EditorApp {
     pub fn new(conn: Connection, db_path: PathBuf) -> Self {
-        let mut app = Self {
-            conn: Some(conn),
+        Self::try_new(conn, db_path.clone())
+            .unwrap_or_else(|error| Self::with_error(db_path, error))
+    }
+
+    fn try_new(conn: Connection, db_path: PathBuf) -> Result<Self, String> {
+        conn.prepare("SELECT m.id, m.type, m.data, m.session_id, m.seq, p.ordinal, p.type, p.data, p.session_id FROM session_message m JOIN session_part p ON p.message_id=m.id LIMIT 0").map_err(|e|friendly_error(&e))?;
+        let mut app = Self::empty(db_path);
+        app.conn = Some(conn);
+        app.try_reload_sessions()?;
+        Ok(app)
+    }
+
+    pub fn recover_database(&mut self, path: PathBuf, ctx: &egui::Context) -> bool {
+        if self.conn.is_some()
+            || self.file_busy()
+            || self.is_saving()
+            || self.has_unsaved_changes()
+            || self.ai.jobs.iter().any(|job| !job.is_finished())
+        {
+            return false;
+        }
+        let result = crate::db::open_db(&path)
+            .map_err(|e| friendly_error(&e))
+            .and_then(|conn| Self::try_new(conn, path.clone()));
+        match result {
+            Ok(mut app) => {
+                app.renderer = std::mem::take(&mut self.renderer);
+                app.icon = self.icon.take();
+                app.theme_path = self.theme_path.take();
+                app.start_sync(ctx);
+                *self = app;
+                ctx.request_repaint();
+                true
+            }
+            Err(error) => {
+                self.db_path = path;
+                self.startup_error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn empty(db_path: PathBuf) -> Self {
+        Self {
+            dialog: None,
+            live: None,
+            revision: 0,
+            sync_inflight: None,
+            sync_ready: false,
+            sync_error: None,
+            draft_conflict: false,
+            conn: None,
+            theme_path: None,
             pending_load: None,
             db_path,
             sessions: Vec::new(),
@@ -73,50 +141,21 @@ impl EditorApp {
             selected_session: None,
             messages: Vec::new(),
             editing: None,
+            edit_generation: 0,
             message_search: String::new(),
             status: "Ready. Select a session on the left.".to_string(),
             status_is_error: false,
-            backup_done: false,
+            last_backup: None,
+            file_result: None,
+            confirm_close: false,
+            allow_close: false,
             startup_error: None,
             show_about: false,
             renderer: String::new(),
             icon: None,
             tail_count: 10,
             loaded_version: None,
-            heights: Vec::new(),
-            matches: None,
-            session_matches: None,
-            groups: Arc::default(),
-            message_scroll_generation: 0,
-            pending_scroll_to_bottom: false,
-            pending_save: None,
-            ai: crate::ai::AiWorkspace::new(),
-        };
-        app.reload_sessions();
-        app
-    }
-
-    pub fn with_error(db_path: PathBuf, message: String) -> Self {
-        Self {
-            conn: None,
-            pending_load: None,
-            db_path,
-            sessions: Vec::new(),
-            search: String::new(),
-            selected_session: None,
-            messages: Vec::new(),
-            editing: None,
-            message_search: String::new(),
-            status: String::new(),
-            status_is_error: true,
-            backup_done: false,
-            startup_error: Some(message),
-            show_about: false,
-            renderer: String::new(),
-            icon: None,
-            tail_count: 10,
-            loaded_version: None,
-            heights: Vec::new(),
+            heights: HeightIndex::default(),
             matches: None,
             session_matches: None,
             groups: Arc::default(),
@@ -125,6 +164,133 @@ impl EditorApp {
             pending_save: None,
             ai: crate::ai::AiWorkspace::new(),
         }
+    }
+
+    pub fn with_error(db_path: PathBuf, message: String) -> Self {
+        Self {
+            status: String::new(),
+            status_is_error: true,
+            startup_error: Some(message),
+            ..Self::empty(db_path)
+        }
+    }
+
+    pub fn start_sync(&mut self, ctx: &egui::Context) {
+        if self.conn.is_some() && self.live.is_none() {
+            self.live = Some(LiveSync::start(self.db_path.clone(), ctx.clone()));
+        }
+    }
+
+    pub fn poll_sync(&mut self) {
+        if self.loading() || self.is_saving() || self.ai.has_active_apply() {
+            return;
+        }
+        let Some(live) = &self.live else {
+            return;
+        };
+        // A retry notification and its recovery may share a single repaint.
+        loop {
+            match live.events.try_recv() {
+                Ok(Event::Changed) => {
+                    self.sync_inflight = Some(self.revision);
+                    let _ = live
+                        .commands
+                        .send(Command::Read(self.selected_session.clone()));
+                    return;
+                }
+                Ok(Event::Data(snapshot)) => {
+                    let current = self.sync_inflight.take() == Some(self.revision);
+                    let _ = live.commands.send(Command::Applied(current));
+                    if current {
+                        self.install_snapshot(snapshot);
+                        self.sync_error = None;
+                        self.sync_ready = true;
+                    }
+                    return;
+                }
+                Ok(Event::Retry(error)) => {
+                    self.sync_inflight = None;
+                    self.sync_error = Some(error);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.live = None;
+                    self.sync_inflight = None;
+                    self.sync_error = Some("Reader stopped. Click Refresh to restart.".into());
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    fn install_snapshot(&mut self, snapshot: Snapshot) {
+        if snapshot.sessions != self.sessions {
+            self.sessions = snapshot.sessions;
+            self.session_matches = None;
+        }
+        let Some(id) = self.selected_session.as_deref() else {
+            return;
+        };
+        if !self.sessions.iter().any(|s| s.id == id) {
+            self.selected_session = None;
+            self.messages.clear();
+            self.matches = None;
+            self.groups = Arc::default();
+            self.heights.reset(0);
+            self.loaded_version = None;
+            self.ai.close_panel();
+            if self.has_unsaved_changes() {
+                self.draft_conflict = true;
+            } else {
+                self.editing = None;
+                self.draft_conflict = false;
+            }
+            self.set_status("The selected session was deleted in OpenCode.");
+            return;
+        }
+        // A display snapshot omits native/tool data. Only opening or explicitly
+        // refreshing a session can advance the destructive export guard.
+        if self.messages == snapshot.messages {
+            return;
+        }
+        if let Some(edit) = self.editing.as_mut() {
+            let current = Self::target_part(&snapshot.messages, &edit.target);
+            if edit.buffer == edit.original {
+                if let Some(part) = current {
+                    if edit.original != part.text {
+                        self.edit_generation = self.edit_generation.wrapping_add(1);
+                    }
+                    edit.buffer.clone_from(&part.text);
+                    edit.original.clone_from(&part.text);
+                } else {
+                    self.editing = None;
+                }
+                self.draft_conflict = false;
+            } else {
+                self.draft_conflict = current.is_none_or(|part| part.text != edit.original);
+            }
+        }
+        if self.ai.visible {
+            self.ai.load_targets(id, &snapshot.messages);
+        }
+        // Preserve measurements above a streaming tail, including when a search is active.
+        let common = self
+            .messages
+            .iter()
+            .zip(&snapshot.messages)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let previous = self.groups.clone();
+        let heights = std::mem::take(&mut self.heights);
+        self.messages = snapshot.messages;
+        self.matches = None;
+        self.filtered_indices();
+        let prefix = previous
+            .iter()
+            .zip(self.groups.iter())
+            .take_while(|(old, new)| old == new && new.0 + new.1 <= common)
+            .count();
+        self.heights.reuse_prefix(&heights, prefix);
     }
 
     pub(crate) fn is_saving(&self) -> bool {
@@ -173,6 +339,8 @@ impl EditorApp {
             return;
         }
         self.ai.close_panel();
+        self.draft_conflict = false;
+        self.edit_generation = self.edit_generation.wrapping_add(1);
         self.editing = Some(EditState {
             target,
             buffer: original.clone(),
@@ -181,11 +349,57 @@ impl EditorApp {
         });
     }
 
+    fn target_part<'a>(messages: &'a [MessageItem], target: &TextTarget) -> Option<&'a PartItem> {
+        let id = match target {
+            TextTarget::UserMessage { message_id }
+            | TextTarget::AssistantPart { message_id, .. }
+            | TextTarget::CompactionSummary { message_id } => message_id,
+        };
+        let msg = messages.iter().find(|m| m.id == *id)?;
+        msg.parts
+            .iter()
+            .find(|p| p.editable && Self::part_target(msg, p) == *target)
+    }
+
+    pub fn latest(&self, target: &TextTarget) -> Option<&str> {
+        Self::target_part(&self.messages, target).map(|p| p.text.as_str())
+    }
+
+    pub fn keep_draft(&mut self, target: &TextTarget, reviewed: &str) -> bool {
+        if !self.draft_conflict || self.is_saving() || self.latest(target) != Some(reviewed) {
+            return false;
+        }
+        let Some(edit) = self.editing.as_mut().filter(|e| &e.target == target) else {
+            return false;
+        };
+        edit.original = reviewed.to_owned();
+        self.draft_conflict = false;
+        self.set_status("Draft retained. Save will replace the version you reviewed.");
+        true
+    }
+
+    pub fn restore_draft(&mut self, target: &TextTarget, text: &str) -> bool {
+        if self.has_unsaved_changes() || self.is_saving() || self.draft_conflict || self.file_busy()
+        {
+            return false;
+        }
+        let Some(edit) = self.editing.as_mut().filter(|e| &e.target == target) else {
+            return false;
+        };
+        edit.buffer = text.to_owned();
+        self.edit_generation = self.edit_generation.wrapping_add(1);
+        self.set_status(
+            "Previous text loaded into the editor. Review it and click Save to restore.",
+        );
+        true
+    }
+
     pub fn cancel_edit(&mut self) {
         if self.save_pending() {
             return;
         }
         self.editing = None;
+        self.draft_conflict = false;
         self.set_status("Editing cancelled.");
     }
 
@@ -197,6 +411,8 @@ impl EditorApp {
             self.warn_unsaved();
             return false;
         }
+        self.revision = self.revision.wrapping_add(1);
+        self.draft_conflict = false;
         self.selected_session = Some(id.to_string());
         self.editing = None;
         self.message_search.clear();
@@ -205,6 +421,7 @@ impl EditorApp {
         true
     }
 
+    #[cfg(test)]
     pub fn select_session(&mut self, id: &str) {
         if !self.begin_selection(id) {
             return;
@@ -224,7 +441,7 @@ impl EditorApp {
         self.messages.clear();
         self.groups = Arc::default();
         self.matches = None;
-        self.heights.clear();
+        self.heights.reset(0);
         self.set_status("");
         // Coalesce rapid selections: only the newest request follows the active read.
         if !self.loading() {
@@ -300,10 +517,10 @@ impl EditorApp {
 
     pub(crate) fn filtered_indices(&mut self) -> std::sync::Arc<[usize]> {
         let trimmed = self.message_search.trim();
-        if let Some((query, indices)) = &self.matches {
-            if query == trimmed {
-                return indices.clone();
-            }
+        if let Some((query, indices)) = &self.matches
+            && query == trimmed
+        {
+            return indices.clone();
         }
         let q_turkish = fold_turkish(trimmed);
         let q_plain = trimmed.to_lowercase();
@@ -333,6 +550,7 @@ impl EditorApp {
             })
             .map(|group| (group[0], group.len()))
             .collect();
+        self.heights.reset(self.groups.len());
         let result: std::sync::Arc<[usize]> = indices.into();
         self.matches = Some((trimmed.into(), result.clone()));
         result
@@ -386,13 +604,13 @@ impl EditorApp {
             Ok(sessions) => {
                 self.sessions = sessions;
                 self.session_matches = None;
-                if let Some(selected) = &self.selected_session {
-                    if !self.sessions.iter().any(|s| &s.id == selected) {
-                        self.selected_session = None;
-                        self.messages.clear();
-                        self.ai.close_panel();
-                        self.matches = None;
-                    }
+                if let Some(selected) = &self.selected_session
+                    && !self.sessions.iter().any(|s| &s.id == selected)
+                {
+                    self.selected_session = None;
+                    self.messages.clear();
+                    self.ai.close_panel();
+                    self.matches = None;
                 }
                 Ok(())
             }
@@ -407,9 +625,10 @@ impl EditorApp {
     }
 
     fn try_reload_messages(&mut self) -> Result<(), String> {
+        self.revision = self.revision.wrapping_add(1);
         self.pending_load = None;
         self.matches = None;
-        self.heights.clear();
+        self.heights.reset(0);
         let Some(id) = self.selected_session.clone() else {
             self.messages.clear();
             return Ok(());
@@ -436,30 +655,6 @@ impl EditorApp {
     pub fn reload_messages(&mut self) {
         if let Err(message) = self.try_reload_messages() {
             self.set_error(message);
-        }
-    }
-
-    fn ensure_backup(&mut self) -> bool {
-        let backup_result = {
-            let Some(conn) = self.conn.as_ref() else {
-                self.set_error("No database connection.");
-                return false;
-            };
-            let backup_path = unique_backup_path(&self.db_path, chrono::Local::now());
-            backup_database(conn, &backup_path)
-        };
-        match backup_result {
-            Ok(()) => {
-                self.backup_done = true;
-                true
-            }
-            Err(e) => {
-                self.set_error(format!(
-                    "Backup failed; nothing was saved: {}",
-                    friendly_error(&e)
-                ));
-                false
-            }
         }
     }
 
@@ -499,170 +694,133 @@ impl EditorApp {
         self.messages[index..].iter().filter(|m| chat(m)).count()
     }
 
-    pub(crate) fn cut_tail(&mut self, index: usize, path: &Path) -> bool {
-        if self.save_pending() {
+    pub fn file_busy(&self) -> bool {
+        self.file_result.is_some()
+    }
+
+    pub fn start_file(&mut self, task: FileTask, ctx: &egui::Context) -> bool {
+        if self.file_busy() || self.is_saving() || self.loading() || self.ai.has_active_apply() {
             return false;
         }
         if self.has_unsaved_changes() {
             self.warn_unsaved();
             return false;
         }
-        let count = self.tail_size(index);
-        let Some(id) = self.selected_session.clone() else {
+        let tail = match &task {
+            FileTask::Cut(_, index) => {
+                if self.tail_size(*index) == 0 {
+                    return false;
+                }
+                self.messages[*index..].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        let Some(conn) = self.conn.take() else {
             return false;
         };
-        if count == 0 || !self.ensure_backup() {
-            return false;
-        }
-        let Some(conn) = self.conn.as_ref() else {
-            return false;
-        };
-        if let Err(e) = crate::transfer::cut_tail_json(
-            conn,
-            &id,
-            &self.messages[index..],
-            path,
-            self.loaded_version,
-        ) {
-            self.set_error(format!("Messages were not deleted: {e}"));
-            return false;
-        }
-        self.tail_count = count;
-        self.editing = None;
-        self.reload_sessions();
-        self.select_session(&id);
-        self.set_status(format!(
-            "Exported and deleted {count} messages: {}",
-            path.display()
-        ));
+        let session = self.selected_session.clone();
+        let path = self.db_path.clone();
+        let version = self.loaded_version;
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.set_status(task.label());
+        self.file_result = Some(rx);
+        self.revision = self.revision.wrapping_add(1);
+        ctx.request_repaint();
+        std::thread::spawn(move || {
+            let mut backup = None;
+            let outcome = task.run(
+                &conn,
+                &path,
+                session.as_deref(),
+                &tail,
+                version,
+                &mut backup,
+            );
+            let _ = tx.send(FileResult {
+                conn,
+                outcome,
+                backup,
+            });
+            ctx.request_repaint();
+        });
         true
     }
 
-    pub fn export_selected_to(&mut self, path: &Path) -> bool {
+    pub fn poll_file(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.file_result else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.file_result = None;
+                self.startup_error = Some(
+                    "File operation interrupted. Reopen the editor to check the database.".into(),
+                );
+                return;
+            }
+            Ok(result) => result,
+        };
+        self.conn = Some(result.conn);
+        self.file_result = None;
+        if result.backup.is_some() {
+            self.last_backup = result.backup;
+        }
+        match result.outcome {
+            Err(error) => self.set_error(error),
+            Ok(result) => {
+                if let Some(n) = result.count {
+                    self.tail_count = n;
+                }
+                if let Some(id) = result.open {
+                    self.search.clear();
+                    self.open_session(&id, ctx);
+                    self.set_status(result.status);
+                    self.reload_sessions();
+                } else {
+                    self.set_status(result.status);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_file(&mut self) -> bool {
+        let ctx = egui::Context::default();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.file_busy() || self.loading() {
+            assert!(std::time::Instant::now() < limit, "worker timeout");
+            self.poll_file(&ctx);
+            self.poll_load(&ctx);
+            std::thread::yield_now();
+        }
+        !self.status_is_error && self.conn.is_some()
+    }
+
+    #[cfg(test)]
+    fn run_file(&mut self, task: FileTask) -> bool {
+        self.start_file(task, &egui::Context::default()) && self.wait_file()
+    }
+    #[cfg(test)]
+    fn cut_tail(&mut self, index: usize, path: &Path) -> bool {
+        self.run_file(FileTask::Cut(path.into(), index))
+    }
+    #[cfg(test)]
+    fn export_to(&mut self, path: &Path, count: Option<usize>) -> bool {
+        self.run_file(FileTask::Json(path.into(), count))
+    }
+    #[cfg(test)]
+    fn export_selected_to(&mut self, path: &Path) -> bool {
         self.export_to(path, None)
     }
-
-    pub fn export_to(&mut self, path: &Path, count: Option<usize>) -> bool {
-        if self.save_pending() {
-            return false;
-        }
-        if self.has_unsaved_changes() {
-            self.warn_unsaved();
-            return false;
-        }
-        let Some(session_id) = self.selected_session.clone() else {
-            self.set_error("Select a session first.");
-            return false;
-        };
-        let result = match (self.conn.as_ref(), count) {
-            (Some(conn), Some(n)) => export_tail_json(conn, &session_id, n),
-            (Some(conn), None) => export_session_json(conn, &session_id),
-            (None, _) => {
-                self.set_error("No database connection.");
-                return false;
-            }
-        };
-        let exported = match result {
-            Ok(value) => value,
-            Err(message) => {
-                self.set_error(format!("Could not export: {message}"));
-                return false;
-            }
-        };
-        let json = match serde_json::to_string_pretty(&exported) {
-            Ok(json) => json,
-            Err(e) => {
-                self.set_error(format!("Could not export: {e}"));
-                return false;
-            }
-        };
-        if let Err(e) = std::fs::write(path, json) {
-            self.set_error(format!("Could not write file: {e}"));
-            return false;
-        }
-        self.set_status(format!("Exported: {}", path.display()));
-        true
-    }
-
-    pub fn import_from_path(&mut self, path: &Path) -> bool {
+    #[cfg(test)]
+    fn import_from_path(&mut self, path: &Path) -> bool {
         self.import_file(path, false)
     }
-
-    pub fn import_file(&mut self, path: &Path, append: bool) -> bool {
-        if self.save_pending() {
-            return false;
-        }
-        if self.has_unsaved_changes() {
-            self.warn_unsaved();
-            return false;
-        }
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) => {
-                self.set_error(format!("Could not read file: {e}"));
-                return false;
-            }
-        };
-        let payload: Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(e) => {
-                self.set_error(format!("Invalid JSON file: {e}"));
-                return false;
-            }
-        };
-        if append != (payload["format"] == TAIL_FORMAT) {
-            self.set_error(if append {
-                "Select a recent-messages file."
-            } else {
-                "For this file, select a target session and use Append to end."
-            });
-            return false;
-        }
-        let target = if append {
-            self.selected_session.clone()
-        } else {
-            None
-        };
-        if append && target.is_none() {
-            self.set_error("Select a target session first.");
-            return false;
-        }
-        if !self.ensure_backup() {
-            return false;
-        }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let result = match (self.conn.as_ref(), target) {
-            (Some(conn), Some(id)) => append_tail_json(conn, &id, &payload, now_ms),
-            (Some(conn), None) => import_session_json(conn, &payload, now_ms),
-            (None, _) => {
-                self.set_error("No database connection.");
-                return false;
-            }
-        };
-        match result {
-            Ok(imported) => {
-                self.editing = None;
-                self.reload_sessions();
-                self.select_session(&imported.session_id);
-                if append {
-                    self.tail_count = imported.message_count;
-                    self.set_status(format!(
-                        "Appended {} messages to the session: {}",
-                        imported.message_count, imported.title
-                    ));
-                    return true;
-                }
-                self.set_status(format!(
-                    "Imported: {} ({} messages, new session {})",
-                    imported.title, imported.message_count, imported.session_id
-                ));
-                true
-            }
-            Err(message) => {
-                self.set_error(format!("Could not import: {message}"));
-                false
-            }
-        }
+    #[cfg(test)]
+    fn import_file(&mut self, path: &Path, append: bool) -> bool {
+        self.run_file(FileTask::Import(path.into(), append))
     }
 
     #[cfg(test)]
@@ -671,9 +829,14 @@ impl EditorApp {
             return false;
         };
         let update_result = match self.conn.as_ref() {
-            Some(conn) => {
-                update_text_with_undo(conn, &self.db_path, &edit.target, &edit.buffer, now_ms)
-            }
+            Some(conn) => save_draft(
+                conn,
+                &self.db_path,
+                &edit.target,
+                &edit.original,
+                &edit.buffer,
+                now_ms,
+            ),
             None => {
                 self.set_error("No database connection.");
                 return false;
@@ -692,6 +855,8 @@ impl EditorApp {
     }
 
     fn finish_saved(&mut self, label: &str, target: &TextTarget, new_text: &str) {
+        self.revision = self.revision.wrapping_add(1);
+        self.draft_conflict = false;
         self.editing = None;
         self.apply_saved_edit_to_memory(target, new_text);
         self.set_status(format!("Saved: {label}"));
@@ -701,37 +866,40 @@ impl EditorApp {
         self.matches = None;
         match target {
             TextTarget::UserMessage { message_id } => {
-                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
-                    if let Some(part) = msg.parts.iter_mut().find(|part| part.editable) {
-                        part.text = new_text.to_string();
-                    }
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id)
+                    && let Some(part) = msg.parts.iter_mut().find(|part| part.editable)
+                {
+                    part.text = new_text.to_string();
                 }
             }
             TextTarget::AssistantPart {
                 message_id,
                 ordinal,
             } => {
-                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
-                    if let Some(part) = msg
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id)
+                    && let Some(part) = msg
                         .parts
                         .iter_mut()
                         .find(|part| part.ordinal == *ordinal && part.editable)
-                    {
-                        part.text = new_text.to_string();
-                    }
+                {
+                    part.text = new_text.to_string();
                 }
             }
             TextTarget::CompactionSummary { message_id } => {
-                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id) {
-                    if let Some(part) = msg.parts.iter_mut().find(|part| part.kind == "summary") {
-                        part.text = new_text.to_string();
-                    }
+                if let Some(msg) = self.messages.iter_mut().find(|msg| &msg.id == message_id)
+                    && let Some(part) = msg.parts.iter_mut().find(|part| part.kind == "summary")
+                {
+                    part.text = new_text.to_string();
                 }
             }
         }
     }
 
     pub fn start_save(&mut self, now_ms: i64, ctx: egui::Context) {
+        if self.draft_conflict {
+            self.set_error("The original changed. Copy your draft and reopen the latest text.");
+            return;
+        }
         if self.pending_save.is_some() {
             self.set_error("Saving is in progress; please wait.");
             return;
@@ -741,12 +909,13 @@ impl EditorApp {
         };
         let (label, target, buffer) =
             (edit.label.clone(), edit.target.clone(), edit.buffer.clone());
+        let original = edit.original.clone();
         let db_path = self.db_path.clone();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let conn = crate::db::open_db(&db_path).map_err(|e| friendly_error(&e))?;
-                update_text_with_undo(&conn, &db_path, &target, &buffer, now_ms)
+                save_draft(&conn, &db_path, &target, &original, &buffer, now_ms)
                     .map_err(|e| format!("Could not save: {}", friendly_error(&e)))?;
                 Ok(())
             })();
@@ -786,6 +955,7 @@ impl EditorApp {
         let can_apply = self.editing.is_none() && self.pending_save.is_none() && !self.loading();
         let tick = self.ai.tick(&self.db_path, ctx, can_apply);
         for job in tick.applied {
+            self.revision = self.revision.wrapping_add(1);
             if self.selected_session.as_deref() == Some(job.session_id.as_str()) {
                 if self.loading() {
                     // An active write may have completed after the reader took its snapshot.
@@ -795,7 +965,7 @@ impl EditorApp {
                 for edit in &job.edits {
                     self.apply_saved_edit_to_memory(&edit.target, &edit.new_text);
                 }
-                self.heights.clear();
+                self.matches = None;
                 if self.ai.visible
                     && let Some(id) = self.selected_session.as_deref()
                 {
@@ -834,6 +1004,75 @@ impl EditorApp {
             }
             Err(message) => self.set_error(message),
         }
+    }
+}
+
+/// Fenwick tree of measured card heights. Rows correspond to filtered groups.
+#[derive(Default)]
+pub(crate) struct HeightIndex {
+    pub rows: Vec<f32>,
+    sums: Vec<f64>,
+}
+
+impl HeightIndex {
+    fn reuse_prefix(&mut self, previous: &Self, count: usize) {
+        let n = count.min(previous.rows.len()).min(self.rows.len());
+        if n == 0 {
+            return;
+        }
+        self.rows[..n].copy_from_slice(&previous.rows[..n]);
+        self.sums[1..=n].copy_from_slice(&previous.sums[1..=n]);
+        // Only ancestors spanning the boundary also contain old measurements.
+        let mut i = n + 1;
+        while i < self.sums.len() {
+            let first = i - i.isolate_lowest_one();
+            self.sums[i] =
+                previous.offset(n) as f64 - previous.offset(first) as f64 + (i - n) as f64 * 180.;
+            i += i.isolate_lowest_one();
+        }
+    }
+    fn reset(&mut self, len: usize) {
+        self.rows.clear();
+        self.rows.resize(len, 180.);
+        self.sums.clear();
+        self.sums
+            .extend((0..=len).map(|i| i.isolate_lowest_one() as f64 * 180.));
+    }
+
+    pub fn update(&mut self, row: usize, height: f32) {
+        let previous = std::mem::replace(&mut self.rows[row], height);
+        if previous == height {
+            return;
+        }
+        let mut i = row + 1;
+        while i < self.sums.len() {
+            self.sums[i] += height as f64 - previous as f64;
+            i += i.isolate_lowest_one();
+        }
+    }
+
+    pub fn offset(&self, mut end: usize) -> f32 {
+        let mut sum = 0.;
+        while end > 0 {
+            sum += self.sums[end];
+            end &= end - 1;
+        }
+        sum as f32
+    }
+
+    pub fn first_visible(&self, y: f32) -> usize {
+        let mut pos = 0;
+        let mut remaining = y as f64;
+        let mut step = self.rows.len().next_power_of_two();
+        while step > 0 {
+            let next = pos + step;
+            if next < self.rows.len() && self.sums[next] <= remaining {
+                pos = next;
+                remaining -= self.sums[next];
+            }
+            step >>= 1;
+        }
+        pos
     }
 }
 
@@ -941,6 +1180,275 @@ mod tests {
     }
 
     #[test]
+    fn conflict_review_rechecks_latest_text_and_never_saves_implicitly() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        app.begin_edit(target.clone(), "eski".into(), "User".into());
+        app.editing.as_mut().unwrap().buffer = "draft".into();
+        let external = |app: &mut EditorApp, text: &str| {
+            writer
+                .execute(
+                    "UPDATE session_message SET data=json_set(data,'$.text',?1) WHERE id='u1'",
+                    [text],
+                )
+                .unwrap();
+            app.install_snapshot(Snapshot {
+                sessions: list_sessions(&writer).unwrap(),
+                messages: load_messages(&writer, "s1").unwrap(),
+            });
+        };
+        external(&mut app, "revision one");
+        assert!(app.draft_conflict);
+        external(&mut app, "revision two");
+        assert!(!app.keep_draft(&target, "revision one"));
+        assert!(app.keep_draft(&target, "revision two"));
+        assert!(!app.draft_conflict && app.has_unsaved_changes());
+        assert_eq!(app.editing.as_ref().unwrap().original, "revision two");
+        assert_eq!(
+            load_messages(&writer, "s1").unwrap()[0].parts[0].text,
+            "revision two"
+        );
+        assert!(app.save_edit(55));
+        assert_eq!(
+            load_messages(&writer, "s1").unwrap()[0].parts[0].text,
+            "draft"
+        );
+        assert_eq!(
+            crate::library::versions(&app.db_path, &target).unwrap()[0].text,
+            "revision two"
+        );
+    }
+
+    #[test]
+    fn search_modal_opens_a_match_with_the_keyboard() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        let ctx = egui::Context::default();
+        crate::ui::set_theme(&ctx, true);
+        app.dialog = Some(crate::library::Dialog::find());
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 660.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::draw(&mut app, ui),
+            );
+            out.textures_delta.clear();
+            out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Assistant") && t.galley.text().contains("yanıt")))
+        };
+        frame(vec![]);
+        frame(vec![]);
+        frame(vec![egui::Event::Text("yanıt".into())]);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while !frame(vec![]) {
+            assert!(
+                std::time::Instant::now() < limit,
+                "Search result never rendered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.selected_session.as_deref(), Some("s1"));
+        assert_eq!(app.message_search, "a1");
+    }
+
+    #[test]
+    fn shortcuts_open_search_save_draft_and_guard_window_close() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let frame = |app: &mut EditorApp, key: Option<egui::Key>, close: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024., 720.),
+                )),
+                ..Default::default()
+            };
+            if close {
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            if let Some(key) = key {
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| crate::ui::draw(app, ui));
+            out.textures_delta.clear();
+            out.viewport_output.values().any(|o| {
+                o.commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose))
+            })
+        };
+        frame(&mut app, Some(egui::Key::K), false);
+        assert!(app.dialog.is_some());
+        app.dialog = None;
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "keep".into();
+        assert!(frame(&mut app, None, true));
+        assert!(app.confirm_close && app.has_unsaved_changes());
+        app.confirm_close = false;
+        frame(&mut app, Some(egui::Key::S), false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.is_saving() {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_save();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.messages[0].parts[0].text, "keep");
+    }
+
+    #[test]
+    fn previous_versions_are_scoped_and_restore_to_a_draft() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let target = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 1,
+        };
+        let other = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+        assert!(
+            crate::library::versions(&app.db_path, &target)
+                .unwrap()
+                .is_empty()
+        );
+        for (field, old, new) in [
+            (&target, "yanıt", "first"),
+            (&other, "düşünce", "private"),
+            (&target, "first", "second"),
+        ] {
+            app.begin_edit(field.clone(), old.into(), "Assistant".into());
+            app.editing.as_mut().unwrap().buffer = new.into();
+            assert!(app.save_edit(42));
+        }
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(crate::db::undo_log_path(&app.db_path))
+            .unwrap();
+        writeln!(file, "bad log line").unwrap();
+        let history = crate::library::versions(&app.db_path, &target).unwrap();
+        assert_eq!(
+            history.iter().map(|v| v.text.as_str()).collect::<Vec<_>>(),
+            ["first", "yanıt"]
+        );
+        app.begin_edit(target.clone(), "second".into(), "Assistant".into());
+        assert!(!app.restore_draft(&other, "wrong"));
+        assert!(app.restore_draft(&target, &history[0].text));
+        assert!(!app.restore_draft(&target, "clobber"));
+        assert!(app.has_unsaved_changes());
+        assert_eq!(
+            load_messages(app.conn.as_ref().unwrap(), "s1").unwrap()[1].parts[1].text,
+            "second"
+        );
+        assert!(app.save_edit(43));
+        assert_eq!(
+            crate::library::versions(&app.db_path, &target).unwrap()[0].text,
+            "second"
+        );
+    }
+
+    #[test]
+    fn library_search_finds_other_sessions_and_excludes_private_parts_by_default() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Second", "C:/demo", 20);
+        f.conn
+            .execute(
+                "INSERT INTO session_message VALUES('other','s2','user',1,1,1,?1)",
+                [
+                    serde_json::json!({"text":format!("{}İstanbul 100%_✅","🙂".repeat(500))})
+                        .to_string(),
+                ],
+            )
+            .unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let find = |q, thinking| crate::library::search(&f.path, q, thinking, &stop).unwrap();
+        let rows = find("istanbul 100%_", false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session, "s2");
+        assert_eq!(rows[0].id, "other");
+        assert!(rows[0].preview.contains("İstanbul"));
+        assert!(rows[0].preview.chars().count() < 200);
+        assert_eq!(find("YANIT", false)[0].id, "a1");
+        assert!(find("düşünce", false).is_empty());
+        assert_eq!(find("düşünce", true).len(), 1);
+        assert!(find("shell", true).is_empty());
+        assert!(find(" ", false).is_empty());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(find("eski", true).is_empty());
+    }
+
+    #[test]
+    fn background_markdown_and_backup_are_safe() {
+        let f = fixture();
+        let path = f.dir.path().join("chat.md");
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        assert!(app.start_file(FileTask::Markdown(path.clone()), &ctx));
+        assert!(!app.start_file(FileTask::Backup, &ctx));
+        assert!(app.wait_file());
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(raw.contains("Deneme") && raw.contains("eski") && raw.contains("yanıt"));
+        assert!(!raw.contains("düşünce") && !raw.contains("shell") && !raw.contains("C:/x"));
+        assert!(app.start_file(FileTask::Backup, &ctx));
+        assert!(app.wait_file());
+        let copy = Connection::open(app.last_backup.as_ref().unwrap()).unwrap();
+        assert_eq!(load_messages(&copy, "s1").unwrap(), app.messages);
+        assert!(app.conn.as_ref().unwrap().is_autocommit());
+    }
+
+    #[test]
+    fn export_refuses_to_clobber_existing_files() {
+        let f = fixture();
+        let path = f.dir.path().join("keep.json");
+        std::fs::write(&path, "keep").unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        assert!(!app.export_selected_to(&path));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
+    }
+
+    #[test]
     fn tail_round_trip() {
         let f = fixture();
         let path = f.path.with_extension("json");
@@ -976,7 +1484,7 @@ mod tests {
         assert_eq!(app.tail_size(0), 2);
         assert_eq!(app.tail_size(2), 0);
         assert!(app.cut_tail(0, &path), "{}", app.status);
-        assert!(app.backup_done);
+        assert!(app.last_backup.is_some());
         assert_eq!(app.tail_count, 2);
         assert_eq!(app.messages.len(), 1);
         assert_eq!(app.messages[0].id, "sys");
@@ -1182,6 +1690,83 @@ mod tests {
         assert!(!app.loading());
         assert_eq!(app.selected_session.as_deref(), Some("s1"));
         assert!(app.has_unsaved_changes());
+    }
+
+    #[test]
+    fn height_index_tracks_dynamic_groups() {
+        let mut index = HeightIndex::default();
+        index.reset(100_000);
+        assert_eq!(index.first_visible(0.), 0);
+        assert_eq!(index.first_visible(179.), 0);
+        assert_eq!(index.first_visible(180.), 1);
+        index.update(0, 300.);
+        index.update(1, 100.);
+        assert_eq!(index.first_visible(399.), 1);
+        assert_eq!(index.first_visible(400.), 2);
+        assert_eq!(index.offset(100_000), 18_000_040.);
+        assert_eq!(index.first_visible(20_000_000.), 99_999);
+        index.reset(2);
+        assert_eq!(index.offset(2), 360.);
+    }
+
+    #[test]
+    fn dark_mode_button_switches_both_ways_without_losing_draft() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.theme_path = Some(f.dir.path().join("theme"));
+        app.select_session("s1");
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "draft".into();
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let mut render = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::draw(&mut app, ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        for (label, dark) in [("Dark mode", true), ("Light mode", false)] {
+            let shapes = render(vec![]);
+            let pos = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + egui::vec2(5., 5.))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                render(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            render(vec![]);
+            assert_eq!(ctx.style_of(ctx.theme()).visuals.dark_mode, dark);
+            assert_eq!(crate::theme::load_dark(&f.dir.path().join("theme")), dark);
+        }
+        assert_eq!(app.editing.unwrap().buffer, "draft");
     }
 
     #[test]
@@ -1753,7 +2338,7 @@ mod tests {
         assert_eq!(app.messages.len(), 2);
         assert_eq!(app.messages[0].parts[0].text, "dosyadan düzenlenmiş metin");
         assert_eq!(app.messages[1].parts[0].text, "yeni düşünce");
-        assert!(app.backup_done);
+        assert!(app.last_backup.is_some());
         let has_backup = std::fs::read_dir(f.dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -1861,6 +2446,257 @@ mod tests {
         assert_eq!(app.filtered_messages().len(), 1);
         app.message_search = "eşleşmeyen".into();
         assert!(app.filtered_messages().is_empty());
+    }
+
+    #[test]
+    fn live_sync_reuses_measured_prefix_across_group_boundaries() {
+        let mut old = HeightIndex::default();
+        old.reset(31);
+        for i in 0..31 {
+            old.update(i, 80. + i as f32);
+        }
+        for n in 0..=31 {
+            let mut new = HeightIndex::default();
+            new.reset(42);
+            new.reuse_prefix(&old, n);
+            let mut sum = 0.;
+            for i in 0..42 {
+                assert_eq!(new.offset(i), sum);
+                assert_eq!(new.first_visible(sum), i);
+                sum += if i < n { 80. + i as f32 } else { 180. };
+            }
+            assert_eq!(new.offset(42), sum);
+        }
+    }
+
+    #[test]
+    fn live_sync_renders_new_message_without_refresh_or_input() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+        let (tx, rx) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = tx.send(());
+        });
+        app.start_sync(&ctx);
+        let mut inserted = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 850.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::ui::draw(&mut app, ui),
+            );
+            out.textures_delta.clear();
+            let shows = |label: &str| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
+            };
+            if shows("External writer message") {
+                assert!(shows("Live"));
+                break;
+            }
+            if !inserted && shows("Live") {
+                writer.execute("INSERT INTO session_message VALUES('u3','s1','user',3,0,0,'{\"text\":\"External writer message\"}')",[]).unwrap();
+                inserted = true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "no automatic UI update");
+            rx.recv_timeout(remaining)
+                .expect("worker must request a repaint");
+        }
+    }
+
+    #[test]
+    fn live_sync_preserves_hidden_tool_output_delete_guard() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        writer.execute_batch("UPDATE session_part SET data=json_set(data,'$.state.output','changed') WHERE ordinal=2").unwrap();
+        app.start_sync(&egui::Context::default());
+        wait_sync(&mut app, |a| a.sync_ready);
+        assert!(!app.cut_tail(1, &f.dir.path().join("cut.json")));
+    }
+
+    #[test]
+    fn live_sync_keeps_ai_selection_and_scroll_heights() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.filtered_indices();
+        app.heights.update(0, 321.);
+        app.open_ai_for(&TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 1,
+        });
+        app.ai.instruction = "Shorten".into();
+        app.start_sync(&egui::Context::default());
+        for i in 1..=12 {
+            writer.execute("UPDATE session_part SET data=json_set(data,'$.text',?1) WHERE message_id='a1' AND ordinal=1",[format!("token {i}")]).unwrap();
+        }
+        wait_sync(&mut app, |a| a.messages[1].parts[1].text == "token 12");
+        assert_eq!(app.heights.rows[0], 321.);
+        assert_eq!(app.ai.selected_count(), 1);
+        assert_eq!(app.ai.selected_char_count(), 8);
+        assert_eq!(app.ai.instruction, "Shorten");
+    }
+
+    #[test]
+    fn live_sync_tracks_wal_commits_without_resetting_the_view() {
+        let f = fixture();
+        f.conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.pending_scroll_to_bottom = false;
+        let generation = app.message_scroll_generation;
+        app.search = "renamed".into();
+        app.message_search = "remote".into();
+        assert!(app.session_indices().is_empty());
+        assert!(app.filtered_indices().is_empty());
+        app.start_sync(&egui::Context::default());
+        writer.execute_batch("BEGIN; UPDATE session_v2 SET title='renamed' WHERE id='s1';
+        UPDATE session_part SET data=json_set(data,'$.text','remote') WHERE message_id='a1' AND ordinal=1;
+        INSERT INTO session_message VALUES('u2','s1','user',3,0,0,'{\"text\":\"remote\"}');").unwrap();
+        wait_sync(&mut app, |a| a.sync_ready);
+        assert_eq!(app.messages.len(), 2);
+        assert_eq!(app.sessions[0].title, "Deneme");
+        writer.execute_batch("COMMIT").unwrap();
+        add_session(&writer, "s2", "p1", "New", "C:/y", 99);
+        wait_sync(&mut app, |a| a.sessions.len() == 2 && a.messages.len() == 3);
+        assert_eq!(app.sessions[0].id, "s2");
+        assert_eq!(app.selected_session.as_deref(), Some("s1"));
+        assert_eq!(app.session_indices().as_ref(), &[1]);
+        assert_eq!(app.filtered_indices().as_ref(), &[1, 2]);
+        assert_eq!(app.message_scroll_generation, generation);
+        assert!(!app.pending_scroll_to_bottom);
+        writer.execute_batch("BEGIN; DELETE FROM session_v2; ROLLBACK; DELETE FROM session_message WHERE id='u2'").unwrap();
+        wait_sync(&mut app, |a| a.messages.len() == 2);
+        assert_eq!(app.sessions.len(), 2);
+        writer
+            .execute_batch("DELETE FROM session_v2 WHERE id='s1'")
+            .unwrap();
+        wait_sync(&mut app, |a| a.selected_session.is_none());
+        assert!(app.messages.is_empty());
+    }
+
+    fn wait_sync(app: &mut EditorApp, done: impl Fn(&EditorApp) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.poll_sync();
+            if done(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sync timeout: {:?}",
+                app.sync_error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn live_sync_protects_drafts_and_recovers_after_lock() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "draft".into();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        app.start_sync(&egui::Context::default());
+        wait_sync(&mut app, |a| a.sync_error.is_some());
+        writer.execute_batch("UPDATE session_message SET data=json_set(data,'$.text','new') WHERE id='u1'; COMMIT").unwrap();
+        wait_sync(&mut app, |a| {
+            a.sync_ready && a.messages[0].parts[0].text == "new"
+        });
+        assert!(app.sync_error.is_none());
+        assert!(app.draft_conflict);
+        assert_eq!(app.editing.as_ref().unwrap().buffer, "draft");
+        writer
+            .execute_batch("DELETE FROM session_v2 WHERE id='s1'")
+            .unwrap();
+        wait_sync(&mut app, |a| a.sessions.is_empty());
+        assert!(app.draft_conflict && app.has_unsaved_changes());
+        app.cancel_edit();
+        assert!(!app.draft_conflict);
+        assert!(app.selected_session.is_none());
+    }
+
+    #[test]
+    fn live_sync_rejects_superseded_snapshots() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Other", "C:/y", 99);
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.start_sync(&egui::Context::default());
+        wait_sync(&mut app, |a| a.sync_inflight.is_some());
+        app.select_session("s2");
+        wait_sync(&mut app, |a| a.sync_ready);
+        assert_eq!(app.selected_session.as_deref(), Some("s2"));
+        assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn manual_save_rejects_a_concurrent_change_even_before_sync() {
+        let f = fixture();
+        let writer = Connection::open(&f.path).unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "my draft".into();
+        writer
+            .execute(
+                "UPDATE session_message SET data=json_set(data,'$.text','remote') WHERE id='u1'",
+                [],
+            )
+            .unwrap();
+        assert!(!app.save_edit(10));
+        assert_eq!(app.editing.as_ref().unwrap().buffer, "my draft");
+        assert_eq!(
+            load_messages(&writer, "s1").unwrap()[0].parts[0].text,
+            "remote"
+        );
+        assert!(!crate::db::undo_log_path(&app.db_path).exists());
+    }
+
+    #[test]
+    fn recovery_opens_valid_local_database_and_refuses_wrong_schema() {
+        let f = fixture();
+        let mut app = EditorApp::with_error(f.path.with_extension("missing"), "missing".into());
+        let ctx = egui::Context::default();
+        let wrong = f.path.with_extension("wrong");
+        Connection::open(&wrong).unwrap();
+        assert!(!app.recover_database(wrong, &ctx));
+        assert!(app.conn.is_none());
+        assert!(app.recover_database(f.path, &ctx));
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.startup_error.is_none());
+        assert!(app.live.is_some());
     }
 
     #[test]

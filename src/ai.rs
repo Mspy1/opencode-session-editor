@@ -130,10 +130,10 @@ struct Service {
 }
 
 fn service_file_candidates() -> Vec<PathBuf> {
-    if let Ok(path) = std::env::var("OPENCODE_SERVICE_FILE") {
-        if !path.trim().is_empty() {
-            return vec![PathBuf::from(path)];
-        }
+    if let Ok(path) = std::env::var("OPENCODE_SERVICE_FILE")
+        && !path.trim().is_empty()
+    {
+        return vec![PathBuf::from(path)];
     }
     let mut candidates = Vec::new();
     let mut push = |base: PathBuf, tail: &[&str]| {
@@ -146,10 +146,10 @@ fn service_file_candidates() -> Vec<PathBuf> {
         }
     };
     for var in ["XDG_STATE_HOME", "XDG_DATA_HOME"] {
-        if let Ok(base) = std::env::var(var) {
-            if !base.trim().is_empty() {
-                push(PathBuf::from(base), &["opencode", "service.json"]);
-            }
+        if let Ok(base) = std::env::var(var)
+            && !base.trim().is_empty()
+        {
+            push(PathBuf::from(base), &["opencode", "service.json"]);
         }
     }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -166,17 +166,17 @@ fn service_file_candidates() -> Vec<PathBuf> {
         push(home, &[".opencode", "service.json"]);
     }
     for var in ["LOCALAPPDATA", "APPDATA"] {
-        if let Ok(base) = std::env::var(var) {
-            if !base.trim().is_empty() {
-                push(PathBuf::from(&base), &["opencode", "service.json"]);
-                push(PathBuf::from(&base), &["opencode", "state", "service.json"]);
-            }
+        if let Ok(base) = std::env::var(var)
+            && !base.trim().is_empty()
+        {
+            push(PathBuf::from(&base), &["opencode", "service.json"]);
+            push(PathBuf::from(&base), &["opencode", "state", "service.json"]);
         }
     }
-    if let Ok(base) = std::env::var("TEMP").or_else(|_| std::env::var("TMP")) {
-        if !base.trim().is_empty() {
-            push(PathBuf::from(base), &["opencode", "service.json"]);
-        }
+    if let Ok(base) = std::env::var("TEMP").or_else(|_| std::env::var("TMP"))
+        && !base.trim().is_empty()
+    {
+        push(PathBuf::from(base), &["opencode", "service.json"]);
     }
     candidates
 }
@@ -1144,16 +1144,15 @@ fn assistant_text(msg: &Value) -> String {
     let mut text = String::new();
     for part in content.into_iter().flatten() {
         let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "text" || (kind.is_empty() && part.get("text").and_then(Value::as_str).is_some())
+        if (kind == "text"
+            || (kind.is_empty() && part.get("text").and_then(Value::as_str).is_some()))
+            && let Some(chunk) = part.get("text").and_then(Value::as_str)
+            && !chunk.is_empty()
         {
-            if let Some(chunk) = part.get("text").and_then(Value::as_str) {
-                if !chunk.is_empty() {
-                    if !text.is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(chunk);
-                }
+            if !text.is_empty() {
+                text.push_str("\n\n");
             }
+            text.push_str(chunk);
         }
     }
     text
@@ -1714,7 +1713,14 @@ fn apply_changes(_job_id: u64, db_path: &Path, changes: Vec<EditChange>) -> Appl
         if change.new_text == change.old_text {
             continue;
         }
-        match update_text_in_tx(&tx, &change.target, &change.new_text, now, Some(&log)) {
+        match update_text_in_tx(
+            &tx,
+            &change.target,
+            &change.new_text,
+            now,
+            Some(&log),
+            Some(&change.old_text),
+        ) {
             Ok(()) => updated.push(AppliedEdit {
                 target: change.target.clone(),
                 new_text: change.new_text.clone(),
@@ -1991,10 +1997,10 @@ impl AiWorkspace {
             match job.stage {
                 JobStage::Running => {
                     job.cancel_requested = true;
-                    if let Some((id, flag)) = &self.active_generation {
-                        if *id == job_id {
-                            flag.store(true, Ordering::Relaxed);
-                        }
+                    if let Some((id, flag)) = &self.active_generation
+                        && *id == job_id
+                    {
+                        flag.store(true, Ordering::Relaxed);
                     }
                 }
                 JobStage::Queued | JobStage::Ready | JobStage::WaitingApply => {
@@ -2010,28 +2016,28 @@ impl AiWorkspace {
 
     pub fn retry(&mut self, job_id: u64) {
         let chosen_model = self.selected_model.clone();
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            if matches!(job.stage, JobStage::Failed(_) | JobStage::Conflict) {
-                if let Some(model) = chosen_model {
-                    job.model = model;
-                }
-                job.stage = JobStage::Queued;
-                job.notice = None;
-                job.changes.clear();
-                job.conflict_retries = 0;
-                job.apply_retries = 0;
-                job.cancel_requested = false;
-                self.retry_at.remove(&job_id);
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id)
+            && matches!(job.stage, JobStage::Failed(_) | JobStage::Conflict)
+        {
+            if let Some(model) = chosen_model {
+                job.model = model;
             }
+            job.stage = JobStage::Queued;
+            job.notice = None;
+            job.changes.clear();
+            job.conflict_retries = 0;
+            job.apply_retries = 0;
+            job.cancel_requested = false;
+            self.retry_at.remove(&job_id);
         }
     }
 
     pub fn apply_now(&mut self, job_id: u64) {
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-            if job.stage == JobStage::Ready {
-                job.stage = JobStage::WaitingApply;
-                job.notice = None;
-            }
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id)
+            && job.stage == JobStage::Ready
+        {
+            job.stage = JobStage::WaitingApply;
+            job.notice = None;
         }
     }
 
@@ -2084,10 +2090,10 @@ impl AiWorkspace {
     }
 
     fn choose_selected_model(&mut self, models: &[ModelChoice]) {
-        if let Some(current) = &self.selected_model {
-            if models.iter().any(|m| m == current) {
-                return;
-            }
+        if let Some(current) = &self.selected_model
+            && models.iter().any(|m| m == current)
+        {
+            return;
         }
         // Never silently choose a paid provider: the user explicitly picks the model.
         self.selected_model = None;
@@ -2205,10 +2211,10 @@ impl AiWorkspace {
                             }
                         }
                         ApplyOutcome::Conflict { key, current } => {
-                            if let Some(target) = job.targets.iter_mut().find(|t| t.key == key) {
-                                if let Some(text) = current.as_ref() {
-                                    target.original = text.clone();
-                                }
+                            if let Some(target) = job.targets.iter_mut().find(|t| t.key == key)
+                                && let Some(text) = current.as_ref()
+                            {
+                                target.original = text.clone();
                             }
                             job.changes.clear();
                             job.conflict_retries = job.conflict_retries.saturating_add(1);
@@ -2277,11 +2283,11 @@ impl AiWorkspace {
                 if !can_apply {
                     return out;
                 }
-                if let Some(due) = self.retry_at.get(&job_id) {
-                    if *due > Instant::now() {
-                        ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
-                        return out;
-                    }
+                if let Some(due) = self.retry_at.get(&job_id)
+                    && *due > Instant::now()
+                {
+                    ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+                    return out;
                 }
                 let changes = job.changes.clone();
                 self.retry_at.remove(&job_id);
@@ -2427,7 +2433,7 @@ mod tests {
             old_text: old.into(),
             new_text: clean.into(),
         };
-        assert!(validate_edits(&[good.clone()], instruction).is_ok());
+        assert!(validate_edits(std::slice::from_ref(&good), instruction).is_ok());
 
         // Quoted text may be literal content the user explicitly wants in the result.
         let literal = "Cevabın içine 'daha kısa' yaz";

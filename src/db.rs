@@ -219,11 +219,12 @@ pub fn filter_sessions(sessions: &[SessionSummary], query: &str) -> Vec<usize> {
 
 pub fn backup_database(conn: &Connection, backup_path: &Path) -> rusqlite::Result<()> {
     use rusqlite::backup::StepResult;
-    let existed = backup_path.exists();
+    // Two editor instances can choose the same timestamp. Only the winner owns this file.
+    std::fs::File::create_new(backup_path).map_err(undo_io_error)?;
     let result = (|| {
         let mut dest = Connection::open(backup_path)?;
         dest.busy_timeout(Duration::from_millis(1000))?;
-        dest.execute_batch("PRAGMA synchronous = OFF;")?;
+        dest.execute_batch("PRAGMA synchronous = FULL;")?;
         let backup = rusqlite::backup::Backup::new(conn, &mut dest)?;
         let deadline = std::time::Instant::now() + Duration::from_millis(5000);
         loop {
@@ -246,9 +247,17 @@ pub fn backup_database(conn: &Connection, backup_path: &Path) -> rusqlite::Resul
                 }
             }
         }
+        drop(backup);
+        let check: String = dest.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some("Backup integrity check failed".into()),
+            ));
+        }
         Ok(())
     })();
-    if result.is_err() && !existed {
+    if result.is_err() {
         let _ = std::fs::remove_file(backup_path);
     }
     result
@@ -289,6 +298,9 @@ pub fn friendly_error(err: &rusqlite::Error) -> String {
         }
         rusqlite::Error::SqliteFailure(e, message) => {
             let raw = message.as_deref().unwrap_or("");
+            if raw == "Backup integrity check failed" {
+                return "SQLite could not verify the backup.".into();
+            }
             if raw.contains("no such table") || raw.contains("no such column") {
                 return "Database schema differs from the expected one (required table/column is missing)."
                     .to_string();
@@ -327,9 +339,10 @@ pub fn update_text(
     new_text: &str,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
-    update_text_impl(conn, target, new_text, now_ms, None)
+    update_text_impl(conn, target, new_text, now_ms, None, None)
 }
 
+#[cfg(test)]
 pub fn update_text_with_undo(
     conn: &Connection,
     db_path: &Path,
@@ -338,8 +351,26 @@ pub fn update_text_with_undo(
     now_ms: i64,
 ) -> rusqlite::Result<std::path::PathBuf> {
     let log_path = undo_log_path(db_path);
-    update_text_impl(conn, target, new_text, now_ms, Some(&log_path))?;
+    update_text_impl(conn, target, new_text, now_ms, Some(&log_path), None)?;
     Ok(log_path)
+}
+
+pub fn save_draft(
+    conn: &Connection,
+    path: &Path,
+    target: &TextTarget,
+    original: &str,
+    replacement: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    update_text_impl(
+        conn,
+        target,
+        replacement,
+        now,
+        Some(&undo_log_path(path)),
+        Some(original),
+    )
 }
 
 pub fn undo_log_path(db_path: &Path) -> std::path::PathBuf {
@@ -356,9 +387,10 @@ fn update_text_impl(
     new_text: &str,
     now_ms: i64,
     undo_log: Option<&Path>,
+    expected: Option<&str>,
 ) -> rusqlite::Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    update_text_in_tx(&tx, target, new_text, now_ms, undo_log)?;
+    update_text_in_tx(&tx, target, new_text, now_ms, undo_log, expected)?;
     tx.commit()
 }
 
@@ -368,6 +400,7 @@ pub(crate) fn update_text_in_tx(
     new_text: &str,
     now_ms: i64,
     undo_log: Option<&Path>,
+    expected: Option<&str>,
 ) -> rusqlite::Result<()> {
     match target {
         TextTarget::UserMessage { message_id } => {
@@ -379,18 +412,10 @@ pub(crate) fn update_text_in_tx(
             if mtype != "user" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let (serialized, old_value) = replace_field_getting_old(&raw, "text", new_text)?;
+            let (serialized, old_value) =
+                replace_field_getting_old(&raw, "text", new_text, expected)?;
             if let Some(log_path) = undo_log {
-                append_undo_entry(
-                    log_path,
-                    now_ms,
-                    "session_message",
-                    message_id,
-                    None,
-                    &mtype,
-                    "text",
-                    &old_value,
-                )?;
+                append_undo_entry(log_path, now_ms, target, &mtype, &old_value)?;
             }
             let changed = tx.execute(
                 "UPDATE session_message SET data = ?1, time_updated = ?2 \
@@ -413,18 +438,10 @@ pub(crate) fn update_text_in_tx(
             if ptype != "text" && ptype != "reasoning" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let (serialized, old_value) = replace_field_getting_old(&raw, "text", new_text)?;
+            let (serialized, old_value) =
+                replace_field_getting_old(&raw, "text", new_text, expected)?;
             if let Some(log_path) = undo_log {
-                append_undo_entry(
-                    log_path,
-                    now_ms,
-                    "session_part",
-                    message_id,
-                    Some(*ordinal),
-                    &ptype,
-                    "text",
-                    &old_value,
-                )?;
+                append_undo_entry(log_path, now_ms, target, &ptype, &old_value)?;
             }
             let changed = tx.execute(
                 "UPDATE session_part SET data = ?1, time_updated = ?2 \
@@ -444,18 +461,10 @@ pub(crate) fn update_text_in_tx(
             if mtype != "compaction" {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let (serialized, old_value) = replace_field_getting_old(&raw, "summary", new_text)?;
+            let (serialized, old_value) =
+                replace_field_getting_old(&raw, "summary", new_text, expected)?;
             if let Some(log_path) = undo_log {
-                append_undo_entry(
-                    log_path,
-                    now_ms,
-                    "session_message",
-                    message_id,
-                    None,
-                    &mtype,
-                    "summary",
-                    &old_value,
-                )?;
+                append_undo_entry(log_path, now_ms, target, &mtype, &old_value)?;
             }
             let changed = tx.execute(
                 "UPDATE session_message SET data = ?1, time_updated = ?2 \
@@ -481,6 +490,7 @@ fn replace_field_getting_old(
     raw: &str,
     field: &str,
     new_value: &str,
+    expected: Option<&str>,
 ) -> rusqlite::Result<(String, String)> {
     let mut data: Value = serde_json::from_str(raw).map_err(|_| corrupt_json_error())?;
     let obj = data.as_object_mut().ok_or_else(corrupt_json_error)?;
@@ -489,6 +499,9 @@ fn replace_field_getting_old(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if expected.is_some_and(|s| s != old_value) {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
     obj.insert(field.to_string(), Value::String(new_value.to_string()));
     let serialized = serde_json::to_string(&data).map_err(|_| corrupt_json_error())?;
     Ok((serialized, old_value))
@@ -497,14 +510,21 @@ fn replace_field_getting_old(
 fn append_undo_entry(
     log_path: &Path,
     now_ms: i64,
-    table: &str,
-    id: &str,
-    ordinal: Option<i64>,
+    target: &TextTarget,
     record_type: &str,
-    field: &str,
     old_value: &str,
 ) -> rusqlite::Result<()> {
     use std::io::Write;
+    let (table, id, ordinal, field) = match target {
+        TextTarget::UserMessage { message_id } => ("session_message", message_id, None, "text"),
+        TextTarget::CompactionSummary { message_id } => {
+            ("session_message", message_id, None, "summary")
+        }
+        TextTarget::AssistantPart {
+            message_id,
+            ordinal,
+        } => ("session_part", message_id, Some(*ordinal), "text"),
+    };
     let entry = serde_json::json!({
         "time_ms": now_ms,
         "table": table,
@@ -1303,6 +1323,19 @@ mod tests {
         assert!(result.is_err());
         locker.execute_batch("ROLLBACK;").unwrap();
         assert_eq!(message_data(&f.conn, "u1")["text"], "eski");
+    }
+
+    #[test]
+    fn backup_rejects_existing_destination_and_failed_integrity_check() {
+        let f = fixture();
+        let backup = f.path.with_extension("bak");
+        std::fs::write(&backup, "protected").unwrap();
+        assert!(backup_database(&f.conn, &backup).is_err());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "protected");
+        f.conn.execute_batch("CREATE TABLE broken(x INTEGER CHECK(x>0)); PRAGMA ignore_check_constraints=ON; INSERT INTO broken VALUES(-1)").unwrap();
+        let invalid = f.path.with_extension("invalid");
+        assert!(backup_database(&f.conn, &invalid).is_err());
+        assert!(!invalid.exists());
     }
 
     #[test]

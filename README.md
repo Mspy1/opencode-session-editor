@@ -17,6 +17,7 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 | Compare and restore an earlier message | **Edit → History → Use as draft** |
 | Save a readable transcript | **Transfer → Export Markdown** |
 | Create a full SQLite backup | **Transfer → Back up database** |
+| Delete the selected session | **Sessions → Delete** |
 
 ### Search, review and recover
 
@@ -42,7 +43,7 @@ When closing the window, the editor warns about unsaved text and pending AI jobs
 - Moves a text into the right-hand editor panel; **Save** writes it to the database.
 - **Edit with OpenCode:** rewrites selected user/assistant texts using a model available in OpenCode. Choose a model and instruction, mark one or more texts, and optionally apply validated suggestions automatically through a safe queue.
 - Saving runs in the background with a single-row SQLite `UPDATE`; it does not copy the whole database. If the database is busy, the app waits without freezing the window (`busy_timeout`, 5 seconds).
-- Before every text edit, the changed record's previous value is appended as one line to `opencode.db.undo.jsonl` next to the database (a lightweight undo record). Full database backups are taken before imports and **Export and delete from here**: `opencode.db.bak-YYYYMMDD-HHMMSS` (with `-1`, `-2` suffixes on name collisions; a failed backup never leaves a partial file).
+- Before every text edit, the changed record's previous value is appended as one line to `opencode.db.undo.jsonl` next to the database (a lightweight undo record). Full database backups are taken before imports, session deletion, and **Export and delete from here**: `opencode.db.bak-YYYYMMDD-HHMMSS` (with `-1`, `-2` suffixes on name collisions; a failed backup never leaves a partial file).
 - Loading the message list avoids parsing large `native`/tool JSON blobs; only the required fields are read through SQLite `json_extract`. After saving, only the affected text is updated in memory instead of reloading the whole session.
 - If a save fails (locked database, deleted record, read-only target, invalid JSON, and so on), the edit buffer is kept and the error is shown in the status bar.
 - Switching sessions, opening another text, or clicking **Refresh** is blocked while there are unsaved changes; click **Save** or **Cancel** first.
@@ -78,7 +79,7 @@ cargo run --release
 
 Ready-to-run executable: `target\release\opencode-editor.exe`.
 
-**Portable version (no installation required):** `dist\opencode-editor-portable-2.0.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.0.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
+**Portable version (no installation required):** `dist\opencode-editor-portable-2.2.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.2.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
 
 To try another database file:
 
@@ -115,7 +116,7 @@ Consecutive assistant messages appear in one card. Open the **Thinking and steps
 2. Click **Edit** below an editable text in the center message cards.
 3. Edit the text in the right panel and click **Save**, or click **Cancel** to discard the changes.
 4. The status bar shows the save/backup result. **Refresh** reloads the session list and the selected session's messages.
-5. **Transfer → Export** writes the selected session to a file. **Transfer → Import** creates a new session and selects it.
+5. **Transfer → Export** writes the selected session to a file. **Transfer → Import** creates a new session and selects it. **Delete** removes the selected session after confirmation and a full database backup.
 6. Change the number in the **Last [10] messages** box and click **Export messages**. Each user or assistant message counts as one. The message search filter is not applied. If the number exceeds the available chat messages, all of them are exported. Thinking and tool parts stay inside their response. Use a full export for system, status, synthetic, and compaction records.
 7. To export without counting, hover over a user or assistant message. **Export and delete from here** at the top right of the card shows the number of messages from the selected message through the end of the conversation. Chat messages hidden by the current search are included. System, status, synthetic, and compaction records stay in place. Confirm and choose a new JSON file. The exported messages are deleted only after the full backup and file verification succeed. On cancel or error, the messages are kept. If another connection wrote to the database (even in another session), use **Refresh** and select the message again. If deletion fails, the JSON file may remain on disk; check the session before appending it again.
 8. Select a target session and use **Append to end** to open that JSON file. The **Last** field shows the resulting message count after a successful export-and-delete or append. A full backup is taken before every import. Messages are appended with their original timestamps, new message IDs, and sequence numbers continuing from the end of the selected session. Appending the same file again creates new copies. The file (`opencode-tail-v1`) contains no source session info or message IDs, but the content may include private text, tool call IDs, and model information. Keep the file private.
@@ -161,7 +162,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-123 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
+125 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, session deletion, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 

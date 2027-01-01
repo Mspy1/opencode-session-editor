@@ -32,6 +32,17 @@ pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionSummary>>
     rows.collect()
 }
 
+pub fn delete_session(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM session_part WHERE session_id=?1", [session_id])?;
+    tx.execute("DELETE FROM session_message WHERE session_id=?1", [session_id])?;
+    if tx.execute("DELETE FROM session_v2 WHERE id=?1", [session_id])? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.commit()
+}
+
 pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<MessageItem>> {
     let mut stmt = conn.prepare(
         "SELECT id, type, seq, time_created, \
@@ -696,6 +707,41 @@ mod tests {
         eprintln!("1000 messages, 2000 parts: median {:?}", samples[3]);
         add_part(c, "a0", "other", 2, "text", r#"{"text":"unrelated"}"#);
         assert_eq!(load_messages(c, "s").unwrap()[0].parts.len(), 2);
+    }
+
+    #[test]
+    fn delete_session_removes_only_the_selected_session_and_its_rows() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Bir", "C:/a", 100);
+        add_session(&f.conn, "s2", "İki", "C:/b", 300);
+        add_message(&f.conn, "m1", "s1", "user", 1, "{}");
+        add_message(&f.conn, "m2", "s2", "user", 1, "{}");
+        add_part(&f.conn, "m1", "s1", 0, "text", "{}");
+        add_part(&f.conn, "m2", "s2", 0, "text", "{}");
+
+        delete_session(&f.conn, "s1").unwrap();
+
+        assert_eq!(
+            list_sessions(&f.conn)
+                .unwrap()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s2"]
+        );
+        let count = |table: &str, column: &str| -> i64 {
+            f.conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {column}='s1'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(count("session_message", "session_id"), 0);
+        assert_eq!(count("session_part", "session_id"), 0);
+        assert_eq!(load_messages(&f.conn, "s2").unwrap().len(), 1);
+        assert!(delete_session(&f.conn, "s1").is_err());
     }
 
     #[test]

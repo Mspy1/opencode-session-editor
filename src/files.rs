@@ -17,12 +17,14 @@ pub enum FileTask {
     Markdown(PathBuf),
     Import(PathBuf, bool),
     Cut(PathBuf, usize),
+    Delete,
 }
 
 pub struct Outcome {
     pub status: String,
     pub open: Option<String>,
     pub count: Option<usize>,
+    pub reload: bool,
 }
 
 fn publish(
@@ -99,6 +101,7 @@ impl FileTask {
             Self::Json(..) | Self::Markdown(_) => "Exporting conversation…",
             Self::Import(..) => "Checking file, backing up and importing…",
             Self::Cut(..) => "Backing up and verifying export before deletion…",
+            Self::Delete => "Backing up and deleting session…",
         }
     }
 
@@ -114,6 +117,7 @@ impl FileTask {
         let id = || session.ok_or("Select a session first.");
         let mut open = None;
         let mut count = None;
+        let mut reload = false;
         let status = match self {
             Self::Backup => {
                 let dest = backup(conn, db_path)?;
@@ -193,11 +197,20 @@ impl FileTask {
                 open = Some(id.into());
                 format!("Exported and deleted {n} messages: {}", path.display())
             }
+            Self::Delete => {
+                let id = id()?;
+                *last_backup = Some(backup(conn, db_path)?);
+                db::delete_session(conn, id)
+                    .map_err(|e| format!("Could not delete session: {}", friendly_error(&e)))?;
+                reload = true;
+                "Deleted session.".into()
+            }
         };
         Ok(Outcome {
             status,
             open,
             count,
+            reload,
         })
     }
 }

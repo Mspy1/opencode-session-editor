@@ -779,6 +779,18 @@ impl EditorApp {
                     self.set_status(result.status);
                     self.reload_sessions();
                 } else {
+                    if result.reload {
+                        if let Err(error) = self.try_reload_sessions() {
+                            self.set_error(error);
+                            return;
+                        }
+                        self.editing = None;
+                        self.draft_conflict = false;
+                        self.groups = Arc::default();
+                        self.heights.reset(0);
+                        self.loaded_version = None;
+                        self.message_search.clear();
+                    }
                     self.set_status(result.status);
                 }
             }
@@ -1435,6 +1447,38 @@ mod tests {
         let copy = Connection::open(app.last_backup.as_ref().unwrap()).unwrap();
         assert_eq!(load_messages(&copy, "s1").unwrap(), app.messages);
         assert!(app.conn.as_ref().unwrap().is_autocommit());
+    }
+
+    #[test]
+    fn delete_session_backs_up_removes_it_and_clears_selection() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Other", "C:/x", 20);
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.select_session("s1");
+        assert!(app.run_file(FileTask::Delete), "{}", app.status);
+        assert!(!app.status_is_error, "{}", app.status);
+        assert!(app.status.contains("Deleted"), "status: {}", app.status);
+        assert!(app.selected_session.is_none());
+        assert!(app.messages.is_empty());
+        assert_eq!(
+            app.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["s2"]
+        );
+        let backup = Connection::open(app.last_backup.as_ref().unwrap()).unwrap();
+        assert_eq!(load_messages(&backup, "s1").unwrap().len(), 2);
+        let conn = Connection::open(&f.path).unwrap();
+        assert!(load_messages(&conn, "s1").unwrap().is_empty());
+        for table in ["session_v2", "session_message", "session_part"] {
+            let column = if table == "session_v2" { "id" } else { "session_id" };
+            let count: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {column}='s1'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[test]

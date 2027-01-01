@@ -133,6 +133,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut refresh_clicked = shortcuts
         && can_reload
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+    let mut delete_clicked = false;
     let mut about_clicked = false;
     let mut export_clicked = false;
     let mut import_clicked = false;
@@ -305,6 +306,14 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 ui.close();
                             }
                         });
+                        delete_clicked = action_button(
+                            ui,
+                            "Delete",
+                            can_reload && app.selected_session.is_some(),
+                            ButtonKind::Danger,
+                        )
+                        .on_hover_text("Delete the selected session")
+                        .clicked();
                     });
                 });
                 rounded_singleline(
@@ -394,6 +403,19 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = clicked_session {
         app.open_session(&id, &ctx);
+    }
+    if delete_clicked {
+        let confirmed = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("Delete session")
+            .set_description(
+                "Delete the selected session and all of its messages?\n\nA database backup is saved first.",
+            )
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if confirmed == rfd::MessageDialogResult::Yes {
+            app.start_file(FileTask::Delete, &ctx);
+        }
     }
     if backup {
         app.start_file(FileTask::Backup, &ctx);

@@ -13,6 +13,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Debug, Clone)]
+pub enum Confirm {
+    DeleteSessions(Vec<String>),
+    DeleteBackup(PathBuf),
+    CutTail(usize),
+}
+
+#[derive(Debug, Clone)]
 pub struct EditState {
     pub target: TextTarget,
     pub buffer: String,
@@ -40,6 +47,7 @@ struct FileResult {
 
 pub struct EditorApp {
     pub dialog: Option<crate::library::Dialog>,
+    pub confirm: Option<Confirm>,
     live: Option<LiveSync>,
     revision: u64,
     sync_inflight: Option<u64>,
@@ -128,6 +136,7 @@ impl EditorApp {
     fn empty(db_path: PathBuf) -> Self {
         Self {
             dialog: None,
+            confirm: None,
             live: None,
             revision: 0,
             sync_inflight: None,
@@ -1610,6 +1619,46 @@ mod tests {
         frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         assert_eq!(app.session_selection, ["s1", "s2"]);
         assert_eq!(app.selected_session.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn delete_confirmation_is_an_in_app_modal() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.confirm = Some(Confirm::DeleteSessions(vec!["s1".into()]));
+        let ctx = egui::Context::default();
+        crate::ui::set_theme(&ctx, true);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui));
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Cancel" => {
+                    Some(t.pos + egui::vec2(3., 3.))
+                }
+                _ => None,
+            })
+        };
+        let pos = frame(vec![]).expect("modal cancel button");
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.selected_session.as_deref(), Some("s1"));
     }
 
     #[test]

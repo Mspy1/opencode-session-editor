@@ -1,4 +1,4 @@
-use crate::app::{EditorApp, format_ms, kind_label, role_label, target_desc};
+use crate::app::{Confirm, EditorApp, format_ms, kind_label, role_label, target_desc};
 use crate::model::{MessageItem, TextTarget};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
@@ -83,6 +83,107 @@ fn guard_close(app: &mut EditorApp, ctx: &egui::Context) {
     }
 }
 
+fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(action) = app.confirm.clone() else {
+        return;
+    };
+    let (title, body, label) = match &action {
+        Confirm::DeleteSessions(ids) => {
+            let n = ids.len();
+            let title = if n == 1 { "Delete session" } else { "Delete sessions" };
+            let body = if n == 1 {
+                "Delete the selected session and all of its messages?\n\nA database backup is saved first."
+                    .to_string()
+            } else {
+                format!(
+                    "Delete {n} selected sessions and all of their messages?\n\nOne database backup is saved first."
+                )
+            };
+            (title.to_string(), body, "Delete")
+        }
+        Confirm::DeleteBackup(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup");
+            (
+                "Delete backup".to_string(),
+                format!("Delete backup \"{name}\"?\n\nThis cannot be undone."),
+                "Delete",
+            )
+        }
+        Confirm::CutTail(index) => {
+            let count = app.tail_size(*index);
+            (
+                "Export and delete from here".to_string(),
+                format!(
+                    "This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. A full backup is taken and the JSON file is verified.\n\nContinue?"
+                ),
+                "Continue",
+            )
+        }
+    };
+    let mut run = false;
+    let modal = egui::Modal::new(egui::Id::unique("confirm_action")).show(ctx, |ui| {
+        let p = palette(ui.visuals().dark_mode);
+        ui.set_width(380.);
+        ui.label(RichText::new(title).size(15.).strong().color(p.text_main));
+        ui.add_space(8.);
+        ui.add(egui::Label::new(RichText::new(body).size(14.).color(p.text_main)).wrap());
+        ui.add_space(16.);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if action_button(ui, label, true, ButtonKind::Danger).clicked() {
+                run = true;
+            }
+            if secondary_button(ui, "Cancel", true) {
+                app.confirm = None;
+            }
+        });
+    });
+    if modal.should_close() {
+        app.confirm = None;
+    }
+    if !run {
+        return;
+    }
+    app.confirm = None;
+    match action {
+        Confirm::DeleteSessions(ids) => {
+            app.start_file(FileTask::Delete(ids), ctx);
+        }
+        Confirm::DeleteBackup(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup")
+                .to_string();
+            match crate::db::delete_backup(&app.db_path, &path) {
+                Ok(()) => {
+                    if app.last_backup.as_deref() == Some(path.as_path()) {
+                        app.last_backup = None;
+                    }
+                    app.set_status(format!("Deleted backup: {name}"));
+                }
+                Err(error) => app.set_error(format!("Could not delete backup: {error}")),
+            }
+        }
+        Confirm::CutTail(index) => {
+            let count = app.tail_size(index);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Export to a new JSON file and delete from session")
+                .add_filter("JSON file", &["json"])
+                .set_file_name(format!(
+                    "last-{count}-messages-{}.json",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ))
+                .save_file()
+            {
+                app.start_file(FileTask::Cut(path, index), ctx);
+            }
+        }
+    }
+}
+
 pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let p = palette(ui.visuals().dark_mode);
     let ctx = ui.ctx().clone();
@@ -160,7 +261,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let saving = app.is_saving() || app.loading();
     let can_reload = !saving && !app.has_unsaved_changes() && !app.ai.has_active_apply();
     let width = ui.available_width();
-    let shortcuts = app.dialog.is_none() && !app.confirm_close && !app.show_about;
+    let shortcuts =
+        app.dialog.is_none() && app.confirm.is_none() && !app.confirm_close && !app.show_about;
     let command =
         |key| shortcuts && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
     if can_reload && command(egui::Key::K) {
@@ -547,51 +649,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.toggle_session_selection(&id, &ctx);
     }
     if let Some(path) = delete_backup {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("backup")
-            .to_string();
-        let confirmed = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Delete backup")
-            .set_description(format!("Delete backup \"{name}\"?\n\nThis cannot be undone."))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if confirmed == rfd::MessageDialogResult::Yes {
-            match crate::db::delete_backup(&app.db_path, &path) {
-                Ok(()) => {
-                    if app.last_backup.as_deref() == Some(path.as_path()) {
-                        app.last_backup = None;
-                    }
-                    app.set_status(format!("Deleted backup: {name}"));
-                }
-                Err(error) => app.set_error(format!("Could not delete backup: {error}")),
-            }
-        }
+        app.confirm = Some(Confirm::DeleteBackup(path));
     }
-    if delete_clicked {
-        let ids = app.session_selection.clone();
-        let count = ids.len();
-        if count > 0 {
-            let description = if count == 1 {
-                "Delete the selected session and all of its messages?\n\nA database backup is saved first."
-                    .to_string()
-            } else {
-                format!(
-                    "Delete {count} selected sessions and all of their messages?\n\nOne database backup is saved first."
-                )
-            };
-            let confirmed = rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Delete sessions")
-                .set_description(description)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if confirmed == rfd::MessageDialogResult::Yes {
-                app.start_file(FileTask::Delete(ids), &ctx);
-            }
-        }
+    if delete_clicked && !app.session_selection.is_empty() {
+        app.confirm = Some(Confirm::DeleteSessions(app.session_selection.clone()));
     }
     if backup {
         app.start_file(FileTask::Backup, &ctx);
@@ -993,28 +1054,11 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
         ctx.request_repaint();
     }
     if let Some(index) = pending_cut {
-        let count = app.tail_size(index);
-        let confirmed=rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Export and delete from here")
-            .set_description(format!("This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. A full backup is taken and the JSON file is verified.\n\nContinue?"))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if confirmed == rfd::MessageDialogResult::Yes
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Export to a new JSON file and delete from session")
-                .add_filter("JSON file", &["json"])
-                .set_file_name(format!(
-                    "last-{count}-messages-{}.json",
-                    chrono::Local::now().format("%Y%m%d-%H%M%S")
-                ))
-                .save_file()
-        {
-            app.start_file(FileTask::Cut(path, index), &ctx);
-        }
+        app.confirm = Some(Confirm::CutTail(index));
     }
 
-    if !app.confirm_close {
+    confirm_action(app, &ctx);
+    if !app.confirm_close && app.confirm.is_none() {
         crate::library::draw(app, &ctx);
     }
     if app.show_about {
@@ -1398,6 +1442,7 @@ pub(crate) fn set_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
     visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.menu_corner_radius = CornerRadius::same(12);
 
     let mut style = (*ctx.style_of(mode)).clone();
     style.visuals = visuals;

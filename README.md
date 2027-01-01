@@ -80,7 +80,7 @@ cargo run --release
 
 Ready-to-run executable: `target\release\opencode-editor.exe`.
 
-**Portable version (no installation required):** `dist\opencode-editor-portable-2.3.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.3.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
+**Portable version (no installation required):** `dist\opencode-editor-portable-2.3.1\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.3.1.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
 
 To try another database file:
 
@@ -163,7 +163,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-127 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, session deletion, backup management, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
+128 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, session deletion, backup management, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 

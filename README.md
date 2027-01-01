@@ -17,7 +17,8 @@ A fast, local desktop app written in Rust + egui (`eframe`) for browsing OpenCod
 | Compare and restore an earlier message | **Edit → History → Use as draft** |
 | Save a readable transcript | **Transfer → Export Markdown** |
 | Create a full SQLite backup | **Transfer → Back up database** |
-| Delete the selected session | **Sessions → Delete** |
+| Delete sessions | **Delete** (Ctrl+click to select multiple) |
+| Manage backups | **Backups** tab (hover a row to delete) |
 
 ### Search, review and recover
 
@@ -79,7 +80,7 @@ cargo run --release
 
 Ready-to-run executable: `target\release\opencode-editor.exe`.
 
-**Portable version (no installation required):** `dist\opencode-editor-portable-2.2.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.2.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
+**Portable version (no installation required):** `dist\opencode-editor-portable-2.3.0\opencode-editor.exe` (or the compressed archive `dist\opencode-editor-portable-2.3.0.zip`). It is a single file; the Visual C++ runtime is not installed separately (the CRT is linked statically). It has no dependencies beyond Windows system DLLs. Put an `opencode.db` next to it to use that database; otherwise it opens OpenCode's database in the user profile.
 
 To try another database file:
 
@@ -116,7 +117,7 @@ Consecutive assistant messages appear in one card. Open the **Thinking and steps
 2. Click **Edit** below an editable text in the center message cards.
 3. Edit the text in the right panel and click **Save**, or click **Cancel** to discard the changes.
 4. The status bar shows the save/backup result. **Refresh** reloads the session list and the selected session's messages.
-5. **Transfer → Export** writes the selected session to a file. **Transfer → Import** creates a new session and selects it. **Delete** removes the selected session after confirmation and a full database backup.
+5. **Transfer → Export** writes the selected session to a file. **Transfer → Import** creates a new session and selects it. **Delete** removes the selected sessions (Ctrl+click to select multiple) after confirmation and one full database backup. The **Backups** tab lists backup files with sizes and refreshes automatically; hover a row to delete that backup.
 6. Change the number in the **Last [10] messages** box and click **Export messages**. Each user or assistant message counts as one. The message search filter is not applied. If the number exceeds the available chat messages, all of them are exported. Thinking and tool parts stay inside their response. Use a full export for system, status, synthetic, and compaction records.
 7. To export without counting, hover over a user or assistant message. **Export and delete from here** at the top right of the card shows the number of messages from the selected message through the end of the conversation. Chat messages hidden by the current search are included. System, status, synthetic, and compaction records stay in place. Confirm and choose a new JSON file. The exported messages are deleted only after the full backup and file verification succeed. On cancel or error, the messages are kept. If another connection wrote to the database (even in another session), use **Refresh** and select the message again. If deletion fails, the JSON file may remain on disk; check the session before appending it again.
 8. Select a target session and use **Append to end** to open that JSON file. The **Last** field shows the resulting message count after a successful export-and-delete or append. A full backup is taken before every import. Messages are appended with their original timestamps, new message IDs, and sequence numbers continuing from the end of the selected session. Appending the same file again creates new copies. The file (`opencode-tail-v1`) contains no source session info or message IDs, but the content may include private text, tool call IDs, and model information. Keep the file private.
@@ -162,7 +163,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-125 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, session deletion, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
+127 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, session deletion, backup management, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 

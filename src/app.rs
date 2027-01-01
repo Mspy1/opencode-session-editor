@@ -53,6 +53,7 @@ pub struct EditorApp {
     pub sessions: Vec<SessionSummary>,
     pub search: String,
     pub selected_session: Option<String>,
+    pub session_selection: Vec<String>,
     pub messages: Vec<MessageItem>,
     pub editing: Option<EditState>,
     pub edit_generation: u64,
@@ -65,6 +66,7 @@ pub struct EditorApp {
     pub allow_close: bool,
     pub startup_error: Option<String>,
     pub show_about: bool,
+    pub sidebar_backups: bool,
     pub renderer: String,
     pub icon: Option<egui::TextureHandle>,
     pub(crate) message_scroll_generation: u64,
@@ -139,6 +141,7 @@ impl EditorApp {
             sessions: Vec::new(),
             search: String::new(),
             selected_session: None,
+            session_selection: Vec::new(),
             messages: Vec::new(),
             editing: None,
             edit_generation: 0,
@@ -151,6 +154,7 @@ impl EditorApp {
             allow_close: false,
             startup_error: None,
             show_about: false,
+            sidebar_backups: false,
             renderer: String::new(),
             icon: None,
             tail_count: 10,
@@ -227,6 +231,8 @@ impl EditorApp {
         if snapshot.sessions != self.sessions {
             self.sessions = snapshot.sessions;
             self.session_matches = None;
+            self.session_selection
+                .retain(|id| self.sessions.iter().any(|s| &s.id == id));
         }
         let Some(id) = self.selected_session.as_deref() else {
             return;
@@ -426,6 +432,8 @@ impl EditorApp {
         if !self.begin_selection(id) {
             return;
         }
+        self.session_selection.clear();
+        self.session_selection.push(id.to_string());
         self.reload_messages();
     }
 
@@ -437,6 +445,12 @@ impl EditorApp {
         if !self.begin_selection(id) {
             return;
         }
+        self.session_selection.clear();
+        self.session_selection.push(id.to_string());
+        self.load_selected(ctx);
+    }
+
+    fn load_selected(&mut self, ctx: &egui::Context) {
         self.ai.close_panel();
         self.messages.clear();
         self.groups = Arc::default();
@@ -447,6 +461,50 @@ impl EditorApp {
         if !self.loading() {
             self.start_load(ctx);
         }
+    }
+
+    pub fn toggle_session_selection(&mut self, id: &str, ctx: &egui::Context) {
+        if self.save_pending() {
+            return;
+        }
+        if self.has_unsaved_changes() {
+            self.warn_unsaved();
+            return;
+        }
+        if let Some(index) = self.session_selection.iter().position(|s| s == id) {
+            self.session_selection.remove(index);
+            if self.selected_session.as_deref() == Some(id) {
+                if let Some(next) = self.session_selection.first().cloned() {
+                    if self.begin_selection(&next) {
+                        self.load_selected(ctx);
+                    }
+                } else {
+                    self.close_selection();
+                }
+            }
+        } else {
+            self.session_selection.push(id.to_string());
+            if self.begin_selection(id) {
+                self.load_selected(ctx);
+            } else {
+                self.session_selection.pop();
+            }
+        }
+    }
+
+    fn close_selection(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending_load = None;
+        self.selected_session = None;
+        self.editing = None;
+        self.draft_conflict = false;
+        self.messages.clear();
+        self.matches = None;
+        self.groups = Arc::default();
+        self.heights.reset(0);
+        self.loaded_version = None;
+        self.message_search.clear();
+        self.ai.close_panel();
     }
 
     fn start_load(&mut self, ctx: &egui::Context) {
@@ -604,6 +662,8 @@ impl EditorApp {
             Ok(sessions) => {
                 self.sessions = sessions;
                 self.session_matches = None;
+                self.session_selection
+                    .retain(|id| self.sessions.iter().any(|s| &s.id == id));
                 if let Some(selected) = &self.selected_session
                     && !self.sessions.iter().any(|s| &s.id == selected)
                 {
@@ -784,12 +844,8 @@ impl EditorApp {
                             self.set_error(error);
                             return;
                         }
-                        self.editing = None;
-                        self.draft_conflict = false;
-                        self.groups = Arc::default();
-                        self.heights.reset(0);
-                        self.loaded_version = None;
-                        self.message_search.clear();
+                        self.close_selection();
+                        self.session_selection.clear();
                     }
                     self.set_status(result.status);
                 }
@@ -1450,35 +1506,110 @@ mod tests {
     }
 
     #[test]
-    fn delete_session_backs_up_removes_it_and_clears_selection() {
+    fn ctrl_selection_bulk_delete_backs_up_once_and_clears_selection() {
         let f = fixture();
         add_session(&f.conn, "s2", "p1", "Other", "C:/x", 20);
+        add_session(&f.conn, "s3", "p1", "Keep", "C:/x", 30);
         let mut app = EditorApp::new(f.conn, f.path.clone());
+        let ctx = egui::Context::default();
         app.select_session("s1");
-        assert!(app.run_file(FileTask::Delete), "{}", app.status);
+        app.toggle_session_selection("s2", &ctx);
+        app.toggle_session_selection("s3", &ctx);
+        assert_eq!(app.session_selection, ["s1", "s2", "s3"]);
+        app.toggle_session_selection("s1", &ctx);
+        assert_eq!(app.session_selection, ["s2", "s3"]);
+        assert_eq!(app.selected_session.as_deref(), Some("s3"));
+        app.select_session("s1");
+        assert_eq!(app.session_selection, ["s1"]);
+        app.toggle_session_selection("s2", &ctx);
+        assert_eq!(app.session_selection, ["s1", "s2"]);
+        assert_eq!(app.selected_session.as_deref(), Some("s2"));
+        while app.loading() {
+            app.poll_load(&ctx);
+            std::thread::yield_now();
+        }
+
+        assert!(
+            app.run_file(FileTask::Delete(app.session_selection.clone())),
+            "{}",
+            app.status
+        );
         assert!(!app.status_is_error, "{}", app.status);
-        assert!(app.status.contains("Deleted"), "status: {}", app.status);
+        assert!(app.status.contains("Deleted 2 sessions"), "status: {}", app.status);
         assert!(app.selected_session.is_none());
+        assert!(app.session_selection.is_empty());
         assert!(app.messages.is_empty());
         assert_eq!(
             app.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            ["s2"]
+            ["s3"]
         );
         let backup = Connection::open(app.last_backup.as_ref().unwrap()).unwrap();
         assert_eq!(load_messages(&backup, "s1").unwrap().len(), 2);
         let conn = Connection::open(&f.path).unwrap();
-        assert!(load_messages(&conn, "s1").unwrap().is_empty());
-        for table in ["session_v2", "session_message", "session_part"] {
-            let column = if table == "session_v2" { "id" } else { "session_id" };
-            let count: i64 = conn
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE {column}='s1'"),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 0, "{table}");
+        for id in ["s1", "s2"] {
+            assert!(load_messages(&conn, id).unwrap().is_empty());
+            for table in ["session_v2", "session_message", "session_part"] {
+                let column = if table == "session_v2" { "id" } else { "session_id" };
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE {column}=?1"),
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "{table} {id}");
+            }
         }
+        let backups = crate::db::list_backups(&f.path).unwrap();
+        assert_eq!(backups.len(), 1);
+        app.select_session("s3");
+        app.toggle_session_selection("s3", &ctx);
+        assert!(app.session_selection.is_empty());
+        assert!(app.selected_session.is_none());
+    }
+
+    #[test]
+    fn ctrl_click_adds_a_second_session_in_the_ui() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Other", "C:/x", 20);
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let ctx = egui::Context::default();
+        crate::ui::set_theme(&ctx, true);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::draw(&mut app, ui));
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Other" => {
+                    Some(t.pos + egui::vec2(3., 3.))
+                }
+                _ => None,
+            })
+        };
+        let pos = frame(vec![]).expect("session title");
+        frame(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+            egui::Event::PointerMoved(pos),
+        ]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.session_selection, ["s1", "s2"]);
+        assert_eq!(app.selected_session.as_deref(), Some("s2"));
     }
 
     #[test]

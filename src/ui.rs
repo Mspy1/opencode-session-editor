@@ -6,6 +6,44 @@ use crate::files::FileTask;
 use crate::library::Dialog;
 use crate::theme::*;
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn sidebar_tab(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> egui::Response {
+    let color = if active { p.accent_text } else { p.text_muted };
+    let mut text = RichText::new(label).size(14.).color(color);
+    if active {
+        text = text.strong();
+    }
+    let response = ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if active {
+        let r = response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.left(), r.bottom() + 4.),
+                egui::pos2(r.right(), r.bottom() + 4.),
+            ],
+            Stroke::new(2., p.accent),
+        );
+    }
+    response
+}
+
 fn guard_close(app: &mut EditorApp, ctx: &egui::Context) {
     let writing = app.file_busy() || app.is_saving() || app.ai.has_active_apply();
     let jobs = app.ai.jobs.iter().any(|j| !j.is_finished());
@@ -251,6 +289,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     let mut clicked_session: Option<String> = None;
+    let mut toggled_session: Option<String> = None;
+    let mut delete_backup: Option<std::path::PathBuf> = None;
     let inspecting = app.ai.visible || app.editing.is_some();
     if !inspecting || width >= 1100. {
         egui::Panel::left("sessions")
@@ -270,151 +310,287 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Sessions")
-                            .size(15.0)
-                            .strong()
-                            .color(p.text_main),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("Transfer", |ui| {
-                            let can_export = app.selected_session.is_some() && can_reload;
-                            ui.set_min_width(196.);
-                            ui.strong("Whole session");
-                            export_clicked = secondary_button(ui, "Export", can_export);
-                            import_clicked = secondary_button(ui, "Import", can_reload);
-                            markdown = secondary_button(ui, "Export Markdown", can_export);
-                            ui.separator();
-                            ui.strong("Chat messages");
-                            ui.horizontal(|ui| {
-                                ui.label("Last");
-                                ui.add(
-                                    egui::DragValue::new(&mut app.tail_count).range(1..=1_000_000),
-                                );
-                            });
-                            tail_export = secondary_button(ui, "Export messages", can_export);
-                            append = secondary_button(ui, "Append to end", can_export);
-                            ui.separator();
-                            backup = secondary_button(ui, "Back up database", can_reload);
-                            if export_clicked
-                                || import_clicked
-                                || tail_export
-                                || append
-                                || markdown
-                                || backup
-                            {
-                                ui.close();
-                            }
-                        });
-                        delete_clicked = action_button(
-                            ui,
-                            "Delete",
-                            can_reload && app.selected_session.is_some(),
-                            ButtonKind::Danger,
-                        )
-                        .on_hover_text("Delete the selected session")
-                        .clicked();
-                    });
-                });
-                rounded_singleline(
-                    ui,
-                    &mut app.search,
-                    "Search title, directory, or ID",
-                    focus_search && app.selected_session.is_none(),
-                );
-                let filtered = app.session_indices();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 62., filtered.len(), |ui, range| {
-                        for &index in &filtered[range] {
-                            let session = &app.sessions[index];
-                            let selected =
-                                app.selected_session.as_deref() == Some(session.id.as_str());
-                            let title = if session.title.trim().is_empty() {
-                                "(untitled)"
-                            } else {
-                                session.title.trim()
-                            };
-                            let card = Frame::NONE
-                                .fill(if selected {
-                                    p.accent_soft
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if selected {
-                                        p.accent
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    },
-                                ))
-                                .corner_radius(8)
-                                .inner_margin(Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 4.;
-                                    ui.set_min_height(46.);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title)
-                                                .size(13.5)
-                                                .strong()
-                                                .color(p.text_main),
+                    if sidebar_tab(ui, "Sessions", !app.sidebar_backups, p).clicked() {
+                        app.sidebar_backups = false;
+                    }
+                    if sidebar_tab(ui, "Backups", app.sidebar_backups, p).clicked() {
+                        app.sidebar_backups = true;
+                    }
+                    if !app.sidebar_backups {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !app.session_selection.is_empty() {
+                                delete_clicked =
+                                    action_button(ui, "Delete", can_reload, ButtonKind::Danger)
+                                        .on_hover_text(
+                                            "Delete selected sessions · Ctrl+click to select multiple",
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_ui(|ui| {
-                                        ui.label(format!(
-                                            "{title}\n{}\n{}",
-                                            session.directory, session.id
-                                        ));
-                                    });
-                                    ui.label(
-                                        RichText::new(format_ms(session.updated_ms))
-                                            .size(11.0)
-                                            .color(p.text_muted),
+                                        .clicked();
+                            }
+                            ui.menu_button("Transfer", |ui| {
+                                let can_export = app.selected_session.is_some() && can_reload;
+                                ui.set_min_width(196.);
+                                ui.strong("Whole session");
+                                export_clicked = secondary_button(ui, "Export", can_export);
+                                import_clicked = secondary_button(ui, "Import", can_reload);
+                                markdown = secondary_button(ui, "Export Markdown", can_export);
+                                ui.separator();
+                                ui.strong("Chat messages");
+                                ui.horizontal(|ui| {
+                                    ui.label("Last");
+                                    ui.add(
+                                        egui::DragValue::new(&mut app.tail_count)
+                                            .range(1..=1_000_000),
                                     );
                                 });
-                            let response = ui.interact(
-                                card.response.rect,
-                                ui.scope_id().with(("session_card", session.id.as_str())),
-                                egui::Sense::click(),
-                            );
-                            if response.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if response.hovered() || response.has_focus() {
-                                let pressed = response.is_pointer_button_down_on();
-                                ui.painter().rect(
-                                    response.rect,
-                                    8,
-                                    p.accent.gamma_multiply(if pressed { 0.19 } else { 0.07 }),
-                                    Stroke::new(if pressed { 1.5 } else { 1. }, p.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            if response.clicked() {
-                                clicked_session = Some(session.id.clone());
-                            }
+                                tail_export =
+                                    secondary_button(ui, "Export messages", can_export);
+                                append = secondary_button(ui, "Append to end", can_export);
+                                ui.separator();
+                                backup = secondary_button(ui, "Back up database", can_reload);
+                                if export_clicked
+                                    || import_clicked
+                                    || tail_export
+                                    || append
+                                    || markdown
+                                    || backup
+                                {
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(4.);
+                if app.sidebar_backups {
+                    let backups = match crate::db::list_backups(&app.db_path) {
+                        Ok(backups) => backups,
+                        Err(error) => {
+                            ui.colored_label(p.red, format!("Could not list backups: {error}"));
+                            Vec::new()
                         }
-                    });
+                    };
+                    let total: u64 = backups.iter().map(|b| b.size).sum();
+                    ui.label(
+                        RichText::new(format!(
+                            "Backups: {} · {}",
+                            backups.len(),
+                            format_bytes(total)
+                        ))
+                        .size(12.)
+                        .color(p.text_muted),
+                    );
+                    if backups.is_empty() {
+                        ui.add_space(8.);
+                        ui.weak("No backups found.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for backup in &backups {
+                                let hovered = ui.rect_contains_pointer(egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2(ui.available_width(), 54.),
+                                ));
+                                Frame::NONE
+                                    .fill(p.bg_soft)
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::symmetric(9, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(
+                                                    (ui.available_width() - 64.).max(60.),
+                                                    40.,
+                                                ),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&backup.name)
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(p.text_main),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(
+                                                        backup.path.display().to_string(),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format_bytes(backup.size))
+                                                            .size(11.)
+                                                            .color(p.text_muted),
+                                                    );
+                                                },
+                                            );
+                                            if hovered {
+                                                if action_button(
+                                                    ui,
+                                                    "Delete",
+                                                    !app.file_busy(),
+                                                    ButtonKind::Danger,
+                                                )
+                                                .on_hover_text("Delete this backup")
+                                                .clicked()
+                                                {
+                                                    delete_backup = Some(backup.path.clone());
+                                                }
+                                            } else {
+                                                ui.add_space(64.);
+                                            }
+                                        });
+                                    });
+                                ui.add_space(6.);
+                            }
+                        });
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                } else {
+                    rounded_singleline(
+                        ui,
+                        &mut app.search,
+                        "Search title, directory, or ID",
+                        focus_search && app.selected_session.is_none(),
+                    );
+                    let filtered = app.session_indices();
+                    let ctrl = ctx.input(|i| i.modifiers.command);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 62., filtered.len(), |ui, range| {
+                            for &index in &filtered[range] {
+                                let session = &app.sessions[index];
+                                let selected = app
+                                    .session_selection
+                                    .iter()
+                                    .any(|id| id == &session.id);
+                                let title = if session.title.trim().is_empty() {
+                                    "(untitled)"
+                                } else {
+                                    session.title.trim()
+                                };
+                                let card = Frame::NONE
+                                    .fill(if selected {
+                                        p.accent_soft
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            p.accent
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                    ))
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 4.;
+                                        ui.set_min_height(46.);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(p.text_main),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            ui.label(format!(
+                                                "{title}\n{}\n{}",
+                                                session.directory, session.id
+                                            ));
+                                        });
+                                        ui.label(
+                                            RichText::new(format_ms(session.updated_ms))
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                let response = ui.interact(
+                                    card.response.rect,
+                                    ui.scope_id().with(("session_card", session.id.as_str())),
+                                    egui::Sense::click(),
+                                );
+                                if response.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if response.hovered() || response.has_focus() {
+                                    let pressed = response.is_pointer_button_down_on();
+                                    ui.painter().rect(
+                                        response.rect,
+                                        8,
+                                        p.accent
+                                            .gamma_multiply(if pressed { 0.19 } else { 0.07 }),
+                                        Stroke::new(if pressed { 1.5 } else { 1. }, p.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if response.clicked() {
+                                    if ctrl {
+                                        toggled_session = Some(session.id.clone());
+                                    } else {
+                                        clicked_session = Some(session.id.clone());
+                                    }
+                                }
+                            }
+                        });
+                }
             });
     }
     if let Some(id) = clicked_session {
         app.open_session(&id, &ctx);
     }
-    if delete_clicked {
+    if let Some(id) = toggled_session {
+        app.toggle_session_selection(&id, &ctx);
+    }
+    if let Some(path) = delete_backup {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup")
+            .to_string();
         let confirmed = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
-            .set_title("Delete session")
-            .set_description(
-                "Delete the selected session and all of its messages?\n\nA database backup is saved first.",
-            )
+            .set_title("Delete backup")
+            .set_description(format!("Delete backup \"{name}\"?\n\nThis cannot be undone."))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
         if confirmed == rfd::MessageDialogResult::Yes {
-            app.start_file(FileTask::Delete, &ctx);
+            match crate::db::delete_backup(&app.db_path, &path) {
+                Ok(()) => {
+                    if app.last_backup.as_deref() == Some(path.as_path()) {
+                        app.last_backup = None;
+                    }
+                    app.set_status(format!("Deleted backup: {name}"));
+                }
+                Err(error) => app.set_error(format!("Could not delete backup: {error}")),
+            }
+        }
+    }
+    if delete_clicked {
+        let ids = app.session_selection.clone();
+        let count = ids.len();
+        if count > 0 {
+            let description = if count == 1 {
+                "Delete the selected session and all of its messages?\n\nA database backup is saved first."
+                    .to_string()
+            } else {
+                format!(
+                    "Delete {count} selected sessions and all of their messages?\n\nOne database backup is saved first."
+                )
+            };
+            let confirmed = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Delete sessions")
+                .set_description(description)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if confirmed == rfd::MessageDialogResult::Yes {
+                app.start_file(FileTask::Delete(ids), &ctx);
+            }
         }
     }
     if backup {

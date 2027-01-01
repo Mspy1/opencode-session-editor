@@ -17,7 +17,7 @@ pub enum FileTask {
     Markdown(PathBuf),
     Import(PathBuf, bool),
     Cut(PathBuf, usize),
-    Delete,
+    Delete(Vec<String>),
 }
 
 pub struct Outcome {
@@ -101,7 +101,7 @@ impl FileTask {
             Self::Json(..) | Self::Markdown(_) => "Exporting conversation…",
             Self::Import(..) => "Checking file, backing up and importing…",
             Self::Cut(..) => "Backing up and verifying export before deletion…",
-            Self::Delete => "Backing up and deleting session…",
+            Self::Delete(_) => "Backing up and deleting sessions…",
         }
     }
 
@@ -197,13 +197,15 @@ impl FileTask {
                 open = Some(id.into());
                 format!("Exported and deleted {n} messages: {}", path.display())
             }
-            Self::Delete => {
-                let id = id()?;
+            Self::Delete(ids) => {
+                if ids.is_empty() {
+                    return Err("Select a session first.".into());
+                }
                 *last_backup = Some(backup(conn, db_path)?);
-                db::delete_session(conn, id)
+                let n = db::delete_sessions(conn, &ids)
                     .map_err(|e| format!("Could not delete session: {}", friendly_error(&e)))?;
                 reload = true;
-                "Deleted session.".into()
+                format!("Deleted {n} session{}.", if n == 1 { "" } else { "s" })
             }
         };
         Ok(Outcome {

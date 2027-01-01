@@ -2,10 +2,17 @@ use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFile {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     if !path.is_file() {
@@ -32,15 +39,66 @@ pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionSummary>>
     rows.collect()
 }
 
-pub fn delete_session(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
+pub fn delete_sessions(conn: &Connection, ids: &[String]) -> rusqlite::Result<usize> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM session_part WHERE session_id=?1", [session_id])?;
-    tx.execute("DELETE FROM session_message WHERE session_id=?1", [session_id])?;
-    if tx.execute("DELETE FROM session_v2 WHERE id=?1", [session_id])? == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+    let mut deleted = 0;
+    for id in ids {
+        tx.execute("DELETE FROM session_part WHERE session_id=?1", [id])?;
+        tx.execute("DELETE FROM session_message WHERE session_id=?1", [id])?;
+        deleted += tx.execute("DELETE FROM session_v2 WHERE id=?1", [id])?;
     }
-    tx.commit()
+    tx.commit()?;
+    if deleted == 0 {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    } else {
+        Ok(deleted)
+    }
+}
+
+fn backup_prefix(db_path: &Path) -> String {
+    format!(
+        "{}.bak-",
+        db_path.file_name().and_then(|n| n.to_str()).unwrap_or("opencode.db")
+    )
+}
+
+pub fn list_backups(db_path: &Path) -> std::io::Result<Vec<BackupFile>> {
+    let prefix = backup_prefix(db_path);
+    let Some(dir) = db_path.parent() else {
+        return Ok(Vec::new());
+    };
+    let mut backups = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata()?;
+        if name.starts_with(&prefix) && meta.is_file() {
+            backups.push(BackupFile {
+                path: entry.path(),
+                name,
+                size: meta.len(),
+            });
+        }
+    }
+    backups.sort_by(|a, b| b.name.cmp(&a.name));
+    Ok(backups)
+}
+
+pub fn delete_backup(db_path: &Path, path: &Path) -> std::io::Result<()> {
+    let valid = path.parent() == db_path.parent()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&backup_prefix(db_path)))
+        && path.is_file();
+    if !valid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Not a backup of the active database.",
+        ));
+    }
+    std::fs::remove_file(path)
 }
 
 pub fn load_messages(conn: &Connection, session_id: &str) -> rusqlite::Result<Vec<MessageItem>> {
@@ -710,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_session_removes_only_the_selected_session_and_its_rows() {
+    fn delete_sessions_removes_only_the_selected_sessions_and_their_rows() {
         let f = fixture();
         add_session(&f.conn, "s1", "Bir", "C:/a", 100);
         add_session(&f.conn, "s2", "İki", "C:/b", 300);
@@ -719,7 +777,7 @@ mod tests {
         add_part(&f.conn, "m1", "s1", 0, "text", "{}");
         add_part(&f.conn, "m2", "s2", 0, "text", "{}");
 
-        delete_session(&f.conn, "s1").unwrap();
+        assert_eq!(delete_sessions(&f.conn, &["s1".into()]).unwrap(), 1);
 
         assert_eq!(
             list_sessions(&f.conn)
@@ -741,7 +799,39 @@ mod tests {
         assert_eq!(count("session_message", "session_id"), 0);
         assert_eq!(count("session_part", "session_id"), 0);
         assert_eq!(load_messages(&f.conn, "s2").unwrap().len(), 1);
-        assert!(delete_session(&f.conn, "s1").is_err());
+        assert!(delete_sessions(&f.conn, &["s1".into()]).is_err());
+    }
+
+    #[test]
+    fn lists_and_deletes_only_matching_backup_files() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        std::fs::write(&db, "active").unwrap();
+        let old = dir.path().join("opencode.db.bak-20260101-100000");
+        let new = dir.path().join("opencode.db.bak-20260102-100000-1");
+        let unrelated = dir.path().join("other.db.bak-20260102-100000");
+        let note = dir.path().join("notes.txt");
+        std::fs::write(&old, "abc").unwrap();
+        std::fs::write(&new, "12345").unwrap();
+        std::fs::write(&unrelated, "x").unwrap();
+        std::fs::write(&note, "x").unwrap();
+
+        let backups = list_backups(&db).unwrap();
+        assert_eq!(
+            backups.iter().map(|b| (b.name.as_str(), b.size)).collect::<Vec<_>>(),
+            [
+                ("opencode.db.bak-20260102-100000-1", 5),
+                ("opencode.db.bak-20260101-100000", 3),
+            ]
+        );
+        delete_backup(&db, &old).unwrap();
+        assert!(!old.exists());
+        assert!(delete_backup(&db, &new).is_ok());
+        assert!(!new.exists());
+        assert!(delete_backup(&db, &db).is_err());
+        assert!(delete_backup(&db, &unrelated).is_err());
+        assert!(delete_backup(&db, &note).is_err());
+        assert!(db.exists() && unrelated.exists() && note.exists());
     }
 
     #[test]

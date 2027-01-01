@@ -1890,6 +1890,8 @@ pub struct AiWorkspace {
     pub selected_variant: Option<String>,
     pub targets: Vec<TargetSpec>,
     pub target_session: Option<String>,
+    pub targets_scroll_generation: u64,
+    pub targets_scroll_pending: bool,
     pub selected_targets: HashSet<String>,
     pub instruction: String,
     pub auto_apply: bool,
@@ -1918,6 +1920,8 @@ impl AiWorkspace {
             selected_variant: None,
             targets: Vec::new(),
             target_session: None,
+            targets_scroll_generation: 0,
+            targets_scroll_pending: false,
             selected_targets: HashSet::new(),
             instruction: String::new(),
             auto_apply: true,
@@ -1941,6 +1945,8 @@ impl AiWorkspace {
                 .retain(|key| existing.contains(key.as_str()));
         } else {
             self.selected_targets.clear();
+            self.targets_scroll_generation = self.targets_scroll_generation.wrapping_add(1);
+            self.targets_scroll_pending = true;
         }
         self.targets = fresh;
         self.recount();

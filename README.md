@@ -161,7 +161,7 @@ cargo test --release -- session_load_batch long_history --nocapture --test-threa
 cargo test
 ```
 
-122 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
+123 automated tests cover SQLite, live sync, conflicts, history, search and keyboard navigation, transfers, backup verification, rendering, AI validation, model variant selection and retry behavior. Four additional model tests are opt-in (`#[ignore]`). They require a running OpenCode service and can consume provider quota.
 
 ## Known limitations
 

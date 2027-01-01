@@ -351,8 +351,10 @@ fn target_picker(ui: &mut egui::Ui, ai: &mut AiWorkspace) {
                     .color(p.text_muted),
             );
         } else {
+            let scroll_to_bottom = std::mem::take(&mut ai.targets_scroll_pending);
             egui::ScrollArea::vertical()
-                .id_salt("ai_targets_scroll")
+                .id_salt(("ai_targets_scroll", ai.targets_scroll_generation))
+                .stick_to_bottom(true)
                 .max_height(172.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, 54., ai.targets.len(), |ui, range| {
@@ -416,6 +418,10 @@ fn target_picker(ui: &mut egui::Ui, ai: &mut AiWorkspace) {
                         }
                     }
                 });
+            if scroll_to_bottom {
+                ui.ctx()
+                    .request_discard("Start texts to edit at the bottom");
+            }
         }
     });
 }
@@ -769,5 +775,57 @@ mod tests {
             assert_eq!(before.text, old);
             assert_eq!(after.text, new);
         }
+    }
+
+    #[test]
+    fn texts_to_edit_starts_scrolled_to_the_bottom() {
+        let mut ai = AiWorkspace::new();
+        ai.visible = true;
+        let messages: Vec<_> = (0..40)
+            .map(|i| crate::model::MessageItem {
+                id: format!("m{i}"),
+                seq: i,
+                role: "user".into(),
+                created_ms: i,
+                parts: vec![crate::model::PartItem {
+                    ordinal: 0,
+                    kind: "text".into(),
+                    editable: true,
+                    text: format!("target {i}"),
+                }],
+            })
+            .collect();
+        ai.load_targets("s1", &messages);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| target_picker(ui, &mut ai),
+        );
+        out.textures_delta.clear();
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape {
+                    Some(t.galley.text().to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            labels.iter().any(|l| l == "target 39"),
+            "newest target not visible: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "target 0"),
+            "oldest target should start scrolled off: {labels:?}"
+        );
     }
 }

@@ -41,6 +41,33 @@ pub fn save_backup_keep(keep: usize) -> std::io::Result<()> {
     std::fs::write(path, keep.to_string())
 }
 
+pub fn backup_enabled_path() -> Option<PathBuf> {
+    settings_path().and_then(|p| p.parent().map(|d| d.join("backups")))
+}
+
+fn read_backup_enabled(path: Option<&Path>) -> bool {
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .is_none_or(|s| s.trim() != "off")
+}
+
+fn write_backup_enabled(path: &Path, enabled: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, if enabled { "on" } else { "off" })
+}
+
+pub fn load_backup_enabled() -> bool {
+    read_backup_enabled(backup_enabled_path().as_deref())
+}
+
+pub fn save_backup_enabled(enabled: bool) -> std::io::Result<()> {
+    let path = backup_enabled_path().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "No settings directory")
+    })?;
+    write_backup_enabled(&path, enabled)
+}
+
 pub struct Palette {
     pub surface: Color32,
     pub bg_soft: Color32,
@@ -236,5 +263,17 @@ mod tests {
         assert!(load_dark(&path));
         save_dark(&path, false).unwrap();
         assert!(!load_dark(&path));
+    }
+
+    #[test]
+    fn backup_toggle_preference_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings/backups");
+        assert!(read_backup_enabled(None));
+        assert!(read_backup_enabled(Some(&path)));
+        write_backup_enabled(&path, false).unwrap();
+        assert!(!read_backup_enabled(Some(&path)));
+        write_backup_enabled(&path, true).unwrap();
+        assert!(read_backup_enabled(Some(&path)));
     }
 }

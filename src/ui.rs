@@ -91,13 +91,19 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
         Confirm::DeleteSessions(ids) => {
             let n = ids.len();
             let title = if n == 1 { "Delete session" } else { "Delete sessions" };
-            let body = if n == 1 {
-                "Delete the selected session and all of its messages?\n\nA database backup is saved first."
-                    .to_string()
+            let backup_note = if app.backup_enabled {
+                if n == 1 {
+                    "A database backup is saved first."
+                } else {
+                    "One database backup is saved first."
+                }
             } else {
-                format!(
-                    "Delete {n} selected sessions and all of their messages?\n\nOne database backup is saved first."
-                )
+                "No backup will be created."
+            };
+            let body = if n == 1 {
+                format!("Delete the selected session and all of its messages?\n\n{backup_note}")
+            } else {
+                format!("Delete {n} selected sessions and all of their messages?\n\n{backup_note}")
             };
             (title.to_string(), body, "Delete")
         }
@@ -114,17 +120,26 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
         }
         Confirm::CutTail(index) => {
             let count = app.tail_size(*index);
+            let backup_note = if app.backup_enabled {
+                "A full backup is taken and the JSON file is verified."
+            } else {
+                "The JSON file is verified; no backup is created."
+            };
             (
                 "Export and delete from here".to_string(),
                 format!(
-                    "This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. A full backup is taken and the JSON file is verified.\n\nContinue?"
+                    "This will export and delete {count} chat messages from the selected message to the end of the session.\n\nMessages hidden by search are included. System and compaction records are kept. {backup_note}\n\nContinue?"
                 ),
                 "Continue",
             )
         }
         Confirm::DeleteMessage(_) => (
             "Delete message".to_string(),
-            "Delete this message and its parts?\n\nA database backup is saved first.".to_string(),
+            if app.backup_enabled {
+                "Delete this message and its parts?\n\nA database backup is saved first.".to_string()
+            } else {
+                "Delete this message and its parts?\n\nNo backup will be created.".to_string()
+            },
             "Delete",
         ),
         Confirm::RestartOpenCode => (
@@ -403,6 +418,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut append = false;
     let mut markdown = false;
     let mut backup = false;
+    let mut backup_toggle: Option<bool> = None;
     let mut restart_opencode = false;
     let mut backup_keep_change: Option<usize> = None;
 
@@ -615,6 +631,17 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .size(12.)
                         .color(p.text_muted),
                     );
+                    let mut enabled = app.backup_enabled;
+                    if ui
+                        .add_enabled(
+                            !app.file_busy(),
+                            egui::Checkbox::new(&mut enabled, "Automatic backups"),
+                        )
+                        .on_hover_text("Save a database backup before delete, import and cut")
+                        .changed()
+                    {
+                        backup_toggle = Some(enabled);
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Keep last").size(11.5).color(p.text_muted));
                         let mut keep = app.backup_keep;
@@ -802,6 +829,9 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(keep) = backup_keep_change {
         app.set_backup_keep(keep);
+    }
+    if let Some(enabled) = backup_toggle {
+        app.set_backup_enabled(enabled);
     }
     if let Some(path) = delete_backup {
         app.confirm = Some(Confirm::DeleteBackup(path));

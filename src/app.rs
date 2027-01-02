@@ -74,6 +74,7 @@ pub struct EditorApp {
     pub status: String,
     pub status_is_error: bool,
     pub last_backup: Option<PathBuf>,
+    pub backup_enabled: bool,
     file_result: Option<Receiver<FileResult>>,
     pub confirm_close: bool,
     pub allow_close: bool,
@@ -169,6 +170,7 @@ impl EditorApp {
             status: "Ready. Select a session on the left.".to_string(),
             status_is_error: false,
             last_backup: None,
+            backup_enabled: true,
             file_result: None,
             confirm_close: false,
             allow_close: false,
@@ -929,6 +931,22 @@ impl EditorApp {
         }
     }
 
+    pub fn set_backup_enabled(&mut self, enabled: bool) {
+        if self.backup_enabled == enabled {
+            return;
+        }
+        self.backup_enabled = enabled;
+        if let Err(error) = crate::theme::save_backup_enabled(enabled) {
+            self.set_error(format!("Could not save backup setting: {error}"));
+        } else {
+            self.set_status(if enabled {
+                "Automatic backups enabled."
+            } else {
+                "Automatic backups disabled."
+            });
+        }
+    }
+
     fn prune_old_backups(&mut self) -> usize {
         if self.backup_keep == 0 {
             return 0;
@@ -1011,7 +1029,8 @@ impl EditorApp {
         let version = self.loaded_version;
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
-        self.set_status(task.label());
+        let backups = self.backup_enabled;
+        self.set_status(task.label(backups));
         self.file_result = Some(rx);
         self.revision = self.revision.wrapping_add(1);
         ctx.request_repaint();
@@ -1024,6 +1043,7 @@ impl EditorApp {
                 &tail,
                 version,
                 &mut backup,
+                backups,
             );
             let _ = tx.send(FileResult {
                 conn,
@@ -1282,10 +1302,7 @@ impl EditorApp {
                 {
                     self.ai.load_targets(id, &self.messages);
                 }
-                self.set_status(format!(
-                    "OpenCode updated {} text(s) (undo record saved).",
-                    job.edits.len()
-                ));
+                self.set_status(format!("OpenCode updated {} text(s).", job.edits.len()));
             } else {
                 self.set_status(format!(
                     "OpenCode updated {} text(s) in another session.",
@@ -1742,12 +1759,7 @@ mod tests {
             app.editing.as_mut().unwrap().buffer = new.into();
             assert!(app.save_edit(42));
         }
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(crate::db::undo_log_path(&app.db_path))
-            .unwrap();
-        writeln!(file, "bad log line").unwrap();
+        assert!(!crate::db::undo_log_path(&app.db_path).exists());
         let history = crate::library::versions(&app.db_path, &target).unwrap();
         assert_eq!(
             history.iter().map(|v| v.text.as_str()).collect::<Vec<_>>(),
@@ -1906,6 +1918,29 @@ mod tests {
         assert_eq!(parts, 0);
         assert!(!app.run_file(FileTask::DeleteMessage("missing".into())));
         assert!(app.status_is_error);
+    }
+
+    #[test]
+    fn automatic_backups_are_optional_but_manual_backup_still_works() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.backup_enabled = false;
+        app.select_session("s1");
+        assert!(app.run_file(FileTask::DeleteMessage("a1".into())), "{}", app.status);
+        assert!(!app.status_is_error);
+        assert!(app.last_backup.is_none());
+        assert!(crate::db::list_backups(&f.path).unwrap().is_empty());
+        assert!(app.conn.as_ref().unwrap().is_autocommit());
+        assert!(app.run_file(FileTask::Delete(vec!["s1".into()])), "{}", app.status);
+        assert!(!app.status_is_error);
+        assert!(app.last_backup.is_none());
+        assert!(crate::db::list_backups(&f.path).unwrap().is_empty());
+        let ctx = egui::Context::default();
+        assert!(app.start_file(FileTask::Backup, &ctx));
+        assert!(app.wait_file());
+        assert!(app.last_backup.is_some());
+        assert_eq!(crate::db::list_backups(&f.path).unwrap().len(), 1);
+        app.backup_enabled = true;
     }
 
     #[test]
@@ -2719,18 +2754,15 @@ mod tests {
     }
 
     #[test]
-    fn save_edit_success_updates_messages_and_writes_undo_log() {
+    fn save_edit_success_updates_messages_with_private_history() {
         let f = fixture();
         let path = f.path.clone();
         let mut app = EditorApp::new(f.conn, path.clone());
         app.select_session("s1");
-        app.begin_edit(
-            TextTarget::UserMessage {
-                message_id: "u1".into(),
-            },
-            "eski".into(),
-            "User".into(),
-        );
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        app.begin_edit(target.clone(), "eski".into(), "User".into());
         app.editing.as_mut().unwrap().buffer = "yeni metin".into();
 
         let saved = app.save_edit(12345);
@@ -2741,9 +2773,8 @@ mod tests {
         assert!(app.status.contains("Saved"), "status: {}", app.status);
         assert_eq!(app.messages[0].parts[0].text, "yeni metin");
         let undo_path = f.dir.path().join("opencode.db.undo.jsonl");
-        let undo = std::fs::read_to_string(&undo_path).unwrap();
-        assert!(undo.contains("\"old_value\":\"eski\""), "undo: {undo}");
-        assert!(undo.contains("\"id\":\"u1\""), "undo: {undo}");
+        assert!(!undo_path.exists());
+        assert_eq!(crate::db::version_history(&path, &target)[0].1, "eski");
         let conn = Connection::open(&path).unwrap();
         let messages = load_messages(&conn, "s1").unwrap();
         assert_eq!(messages[0].parts[0].text, "yeni metin");
@@ -2934,18 +2965,15 @@ mod tests {
     }
 
     #[test]
-    fn async_save_updates_messages_and_writes_undo_log() {
+    fn async_save_updates_messages_with_private_history() {
         let f = fixture();
         let path = f.path.clone();
         let mut app = EditorApp::new(f.conn, path.clone());
         app.select_session("s1");
-        app.begin_edit(
-            TextTarget::UserMessage {
-                message_id: "u1".into(),
-            },
-            "eski".into(),
-            "User".into(),
-        );
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        app.begin_edit(target.clone(), "eski".into(), "User".into());
         app.editing.as_mut().unwrap().buffer = "asenkron yeni".into();
 
         let ctx = egui::Context::default();
@@ -2960,8 +2988,8 @@ mod tests {
         assert!(!app.status_is_error, "status: {}", app.status);
         assert_eq!(app.messages[0].parts[0].text, "asenkron yeni");
         let undo_path = f.dir.path().join("opencode.db.undo.jsonl");
-        let undo = std::fs::read_to_string(&undo_path).unwrap();
-        assert!(undo.contains("\"old_value\":\"eski\""), "undo: {undo}");
+        assert!(!undo_path.exists());
+        assert_eq!(crate::db::version_history(&path, &target)[0].1, "eski");
         let conn = Connection::open(&path).unwrap();
         let messages = load_messages(&conn, "s1").unwrap();
         assert_eq!(messages[0].parts[0].text, "asenkron yeni");

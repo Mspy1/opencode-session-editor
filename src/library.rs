@@ -8,7 +8,6 @@ use crate::{
 use eframe::egui;
 use rusqlite::{Connection, OpenFlags};
 use std::{
-    io::{Read, Seek, SeekFrom},
     path::Path,
     sync::{
         Arc,
@@ -19,7 +18,6 @@ use std::{
 };
 
 const RESULT_LIMIT: usize = 100;
-const LOG_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub struct Hit {
     pub session: String,
@@ -35,68 +33,10 @@ pub struct Version {
 }
 
 pub fn versions(path: &Path, target: &TextTarget) -> Result<Vec<Version>, String> {
-    let mut file = match std::fs::File::open(db::undo_log_path(path)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(format!("Cannot open history: {e}")),
-    };
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let start = size.saturating_sub(LOG_LIMIT);
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(LOG_LIMIT)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let mut rows = bytes.split(|b| *b == b'\n');
-    if start > 0 {
-        rows.next();
-    }
-    let mut result = Vec::new();
-    for line in rows.rev() {
-        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else {
-            continue;
-        };
-        let matches = match target {
-            TextTarget::UserMessage { message_id } => {
-                entry["table"] == "session_message"
-                    && entry["id"] == message_id.as_str()
-                    && entry["type"] == "user"
-                    && entry["ordinal"].is_null()
-                    && entry["field"] == "text"
-            }
-            TextTarget::CompactionSummary { message_id } => {
-                entry["table"] == "session_message"
-                    && entry["id"] == message_id.as_str()
-                    && entry["type"] == "compaction"
-                    && entry["ordinal"].is_null()
-                    && entry["field"] == "summary"
-            }
-            TextTarget::AssistantPart {
-                message_id,
-                ordinal,
-            } => {
-                entry["table"] == "session_part"
-                    && entry["id"] == message_id.as_str()
-                    && entry["ordinal"].as_i64() == Some(*ordinal)
-                    && matches!(entry["type"].as_str(), Some("text" | "reasoning"))
-                    && entry["field"] == "text"
-            }
-        };
-        if matches
-            && let (Some(time), Some(text)) =
-                (entry["time_ms"].as_i64(), entry["old_value"].as_str())
-        {
-            result.push(Version {
-                time,
-                text: text.into(),
-            });
-            if result.len() == 50 {
-                break;
-            }
-        }
-    }
-    Ok(result)
+    Ok(db::version_history(path, target)
+        .into_iter()
+        .map(|(time, text)| Version { time, text })
+        .collect())
 }
 
 fn snippet(text: &str, query: &str, plain: &str) -> Option<String> {
@@ -427,7 +367,7 @@ fn draw_view(
                 return;
             };
             if entries.is_empty() {
-                ui.weak("No previous text found in the recent undo log.");
+                ui.weak("No previous text found in this session.");
                 return;
             }
             ui.horizontal_wrapped(|ui| {

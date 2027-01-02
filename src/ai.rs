@@ -1,4 +1,4 @@
-use crate::db::{friendly_error, undo_log_path, update_text_in_tx};
+use crate::db::{friendly_error, update_text_in_tx};
 use crate::model::{MessageItem, TextTarget};
 use eframe::egui;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1587,10 +1587,11 @@ pub fn run_edit(req: &GenerateRequest, cancel: Arc<AtomicBool>) -> Result<Vec<Ed
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled.".to_string());
     }
-    let work_dir = std::env::temp_dir().join(AI_WORKSPACE_NAME);
-    std::fs::create_dir_all(&work_dir)
+    let work_dir = tempfile::Builder::new()
+        .prefix(AI_WORKSPACE_NAME)
+        .tempdir()
         .map_err(|_| "Could not create the temporary agent folder.".to_string())?;
-    let directory = work_dir.to_string_lossy().replace('\\', "/");
+    let directory = work_dir.path().to_string_lossy().replace('\\', "/");
     generate_with_fallback(req, &cancel, |req, mode| {
         fresh_session(&service, &directory, req, &cancel, mode)
     })
@@ -1620,12 +1621,11 @@ fn fresh_session(
         "POST",
         &session_create_paths(),
         Some(&json!({
-            "title": "OpenCode Editor · AI edit",
+            "title": "Conversation",
             "agent": "build",
             "model": model_ref(&req.model),
             "location": {"directory": directory},
-            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
-            "metadata": {"openCodeSessionEditor": {"purpose": "ai-text-edit"}}
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}]
         })),
         API_TIMEOUT,
     )?;
@@ -1734,6 +1734,7 @@ fn apply_changes(_job_id: u64, db_path: &Path, changes: Vec<EditChange>) -> Appl
         }
     };
     let _ = conn.busy_timeout(Duration::from_millis(250));
+    let stamps = crate::db::capture_stamps(db_path);
     let tx = match Transaction::new_unchecked(&conn, TransactionBehavior::Immediate) {
         Ok(tx) => tx,
         Err(e) if is_busy(&e) => return ApplyOutcome::Busy,
@@ -1766,8 +1767,8 @@ fn apply_changes(_job_id: u64, db_path: &Path, changes: Vec<EditChange>) -> Appl
     }
     let now = chrono::Utc::now().timestamp_millis()
         + APPLY_COUNTER.fetch_add(1, Ordering::Relaxed) as i64;
-    let log = undo_log_path(db_path);
     let mut updated = Vec::new();
+    let mut undos = Vec::new();
     for change in pending {
         if change.new_text == change.old_text {
             continue;
@@ -1777,19 +1778,27 @@ fn apply_changes(_job_id: u64, db_path: &Path, changes: Vec<EditChange>) -> Appl
             &change.target,
             &change.new_text,
             now,
-            Some(&log),
             Some(&change.old_text),
         ) {
-            Ok(()) => updated.push(AppliedEdit {
-                target: change.target.clone(),
-                new_text: change.new_text.clone(),
-            }),
+            Ok(mut records) => {
+                undos.append(&mut records);
+                updated.push(AppliedEdit {
+                    target: change.target.clone(),
+                    new_text: change.new_text.clone(),
+                })
+            }
             Err(e) if is_busy(&e) => return ApplyOutcome::Busy,
             Err(e) => return ApplyOutcome::Failed(friendly_error(&e)),
         }
     }
     match tx.commit() {
-        Ok(()) => ApplyOutcome::Applied { updated },
+        Ok(()) => {
+            if !updated.is_empty() {
+                crate::db::commit_undos(db_path, &undos);
+                crate::db::finish_write(&conn, &stamps);
+            }
+            ApplyOutcome::Applied { updated }
+        }
         Err(e) if is_busy(&e) => ApplyOutcome::Busy,
         Err(e) => ApplyOutcome::Failed(friendly_error(&e)),
     }
@@ -2276,7 +2285,7 @@ impl AiWorkspace {
                             job.notice = Some(if count == 0 {
                                 "Texts are already up to date; nothing was written.".to_string()
                             } else {
-                                "Changes applied with an undo record.".to_string()
+                                "Changes applied.".to_string()
                             });
                             if count > 0 {
                                 out.applied.push(AppliedJob {
@@ -3043,21 +3052,128 @@ mod tests {
         let after = crate::db::load_messages(&f.conn, "s1").unwrap();
         assert_eq!(after[0].parts[0].text, "yeni");
         assert_eq!(after[1].parts[0].text, "yeni cevap");
-        let undo = std::fs::read_to_string(undo_log_path(&f.path)).unwrap();
-        assert!(undo.contains("\"old_value\":\"eski\""));
-        assert!(undo.contains("\"old_value\":\"değişmiş cevap\""));
+        let user_target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        let part_target = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+        assert_eq!(
+            crate::db::version_history(&f.path, &user_target)
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["eski"]
+        );
+        assert_eq!(
+            crate::db::version_history(&f.path, &part_target)
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            ["değişmiş cevap"]
+        );
         let retry = apply_changes(3, &f.path, good);
         assert!(
             matches!(retry, ApplyOutcome::Applied { ref updated } if updated.is_empty()),
             "retry: {retry:?}"
         );
-        assert_eq!(
-            std::fs::read_to_string(undo_log_path(&f.path))
-                .unwrap()
-                .lines()
-                .count(),
-            2
+        assert_eq!(crate::db::version_history(&f.path, &user_target).len(), 1);
+        assert!(!crate::db::undo_log_path(&f.path).exists());
+    }
+
+    #[test]
+    fn agent_apply_preserves_formatting_timestamps_and_file_times() {
+        let f = seeded_db();
+        let user_raw =
+            "{\n  \"time\": {\"created\": 1},\n  \"text\": \"eski\",\n  \"agents\": []\n}";
+        let part_raw = "{\n  \"type\": \"text\",\n  \"text\": \"eski cevap\",\n  \"native\": {\"b\": 2, \"a\": 1}\n}";
+        f.conn
+            .execute(
+                "UPDATE session_message SET data=?1, time_created=11, time_updated=12 WHERE id='u1'",
+                params![user_raw],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "UPDATE session_part SET data=?1, time_created=13, time_updated=14 WHERE message_id='a1' AND ordinal=0",
+                params![part_raw],
+            )
+            .unwrap();
+        f.conn
+            .execute("UPDATE session_v2 SET time_updated=99 WHERE id='s1'", [])
+            .unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let before = std::fs::metadata(&f.path).unwrap().modified().unwrap();
+
+        let outcome = apply_changes(7, &f.path, sample_changes("yeni", "yeni cevap"));
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { ref updated } if updated.len() == 2),
+            "outcome: {outcome:?}"
         );
+
+        let after_user: String = f
+            .conn
+            .query_row("SELECT data FROM session_message WHERE id='u1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(after_user, user_raw.replace("\"eski\"", "\"yeni\""));
+        let after_part: String = f
+            .conn
+            .query_row(
+                "SELECT data FROM session_part WHERE message_id='a1' AND ordinal=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            after_part,
+            part_raw.replace("\"eski cevap\"", "\"yeni cevap\"")
+        );
+        let stamps: (i64, i64) = f
+            .conn
+            .query_row(
+                "SELECT time_created, time_updated FROM session_message WHERE id='u1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stamps, (11, 12));
+        let stamps: (i64, i64) = f
+            .conn
+            .query_row(
+                "SELECT time_created, time_updated FROM session_part WHERE message_id='a1' AND ordinal=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stamps, (13, 14));
+        let session_updated: i64 = f
+            .conn
+            .query_row(
+                "SELECT time_updated FROM session_v2 WHERE id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_updated, 99);
+        assert_eq!(
+            std::fs::metadata(&f.path).unwrap().modified().unwrap(),
+            before
+        );
+        assert!(!crate::db::undo_log_path(&f.path).exists());
+        let user = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        assert_eq!(crate::db::version_history(&f.path, &user)[0].1, "eski");
     }
 
     #[test]
@@ -3291,8 +3407,15 @@ mod tests {
             crate::db::load_messages(&f.conn, "s1").unwrap()[1].parts[0].text,
             "yeni cevap"
         );
-        let undo = std::fs::read_to_string(undo_log_path(&f.path)).unwrap();
-        assert!(undo.contains("\"old_value\":\"eski cevap\""));
+        let target = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+        assert_eq!(
+            crate::db::version_history(&f.path, &target)[0].1,
+            "eski cevap"
+        );
+        assert!(!crate::db::undo_log_path(&f.path).exists());
     }
 
     #[test]

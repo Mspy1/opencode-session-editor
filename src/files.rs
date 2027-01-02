@@ -96,14 +96,18 @@ fn transcript(conn: &Connection, id: &str, path: &Path) -> Result<(), String> {
 }
 
 impl FileTask {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, backups: bool) -> &'static str {
         match self {
             Self::Backup => "Creating database backup…",
             Self::Json(..) | Self::Markdown(_) => "Exporting conversation…",
-            Self::Import(..) => "Checking file, backing up and importing…",
-            Self::Cut(..) => "Backing up and verifying export before deletion…",
-            Self::Delete(_) => "Backing up and deleting sessions…",
-            Self::DeleteMessage(_) => "Backing up and deleting message…",
+            Self::Import(..) if backups => "Checking file, backing up and importing…",
+            Self::Import(..) => "Checking file and importing…",
+            Self::Cut(..) if backups => "Backing up and verifying export before deletion…",
+            Self::Cut(..) => "Verifying export before deletion…",
+            Self::Delete(_) if backups => "Backing up and deleting sessions…",
+            Self::Delete(_) => "Deleting sessions…",
+            Self::DeleteMessage(_) if backups => "Backing up and deleting message…",
+            Self::DeleteMessage(_) => "Deleting message…",
         }
     }
 
@@ -115,8 +119,16 @@ impl FileTask {
         tail: &[MessageItem],
         version: Option<i64>,
         last_backup: &mut Option<PathBuf>,
+        backups: bool,
     ) -> Result<Outcome, String> {
         let id = || session.ok_or("Select a session first.");
+        let auto_backup = |conn: &Connection, db_path: &Path| -> Result<Option<PathBuf>, String> {
+            if backups {
+                backup(conn, db_path).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
         let mut open = None;
         let mut count = None;
         let mut reload = false;
@@ -161,7 +173,7 @@ impl FileTask {
                 if append {
                     id()?;
                 }
-                *last_backup = Some(backup(conn, db_path)?);
+                *last_backup = auto_backup(conn, db_path)?;
                 let now = chrono::Utc::now().timestamp_millis();
                 let result = if append {
                     transfer::append_tail_json(conn, id()?, &data, now)
@@ -188,7 +200,7 @@ impl FileTask {
                 if tail.is_empty() {
                     return Err("Select a chat message.".into());
                 }
-                *last_backup = Some(backup(conn, db_path)?);
+                *last_backup = auto_backup(conn, db_path)?;
                 transfer::cut_tail_json(conn, id, tail, &path, version)
                     .map_err(|e| format!("Messages were not deleted: {e}"))?;
                 let n = tail
@@ -203,7 +215,7 @@ impl FileTask {
                 if ids.is_empty() {
                     return Err("Select a session first.".into());
                 }
-                *last_backup = Some(backup(conn, db_path)?);
+                *last_backup = auto_backup(conn, db_path)?;
                 let n = db::delete_sessions(conn, &ids)
                     .map_err(|e| format!("Could not delete session: {}", friendly_error(&e)))?;
                 reload = true;
@@ -211,7 +223,7 @@ impl FileTask {
             }
             Self::DeleteMessage(message_id) => {
                 let id = id()?;
-                *last_backup = Some(backup(conn, db_path)?);
+                *last_backup = auto_backup(conn, db_path)?;
                 db::delete_message(
                     conn,
                     id,

@@ -60,6 +60,7 @@ fn main() -> eframe::Result {
     };
 
     app.backup_keep = theme::load_backup_keep();
+    app.backup_enabled = theme::load_backup_enabled();
 
     let icon = std::sync::Arc::new(
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))

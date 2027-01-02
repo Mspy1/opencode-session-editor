@@ -1,11 +1,78 @@
 use crate::model::{MessageItem, PartItem, SessionSummary, TextTarget};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
+const HISTORY_LIMIT: usize = 16 * 1024 * 1024;
+
+struct UndoEntry {
+    key: PathBuf,
+    time_ms: i64,
+    table: &'static str,
+    id: String,
+    ordinal: Option<i64>,
+    kind: String,
+    field: &'static str,
+    old_value: String,
+}
+
+fn history_queue() -> &'static Mutex<(VecDeque<UndoEntry>, usize)> {
+    static HISTORY: OnceLock<Mutex<(VecDeque<UndoEntry>, usize)>> = OnceLock::new();
+    HISTORY.get_or_init(|| Mutex::new((VecDeque::new(), 0)))
+}
+
+fn history_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn version_history(db_path: &Path, target: &TextTarget) -> Vec<(i64, String)> {
+    let key = history_key(db_path);
+    let queue = history_queue();
+    let guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .0
+        .iter()
+        .rev()
+        .filter(|e| e.key == key && e.matches(target))
+        .take(50)
+        .map(|e| (e.time_ms, e.old_value.clone()))
+        .collect()
+}
+
+impl UndoEntry {
+    fn matches(&self, target: &TextTarget) -> bool {
+        match target {
+            TextTarget::UserMessage { message_id } => {
+                self.table == "session_message"
+                    && self.id == *message_id
+                    && self.kind == "user"
+                    && self.ordinal.is_none()
+                    && self.field == "text"
+            }
+            TextTarget::CompactionSummary { message_id } => {
+                self.table == "session_message"
+                    && self.id == *message_id
+                    && self.kind == "compaction"
+                    && self.ordinal.is_none()
+                    && self.field == "summary"
+            }
+            TextTarget::AssistantPart {
+                message_id,
+                ordinal,
+            } => {
+                self.table == "session_part"
+                    && self.id == *message_id
+                    && self.ordinal == Some(*ordinal)
+                    && matches!(self.kind.as_str(), "text" | "reasoning")
+                    && self.field == "text"
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupFile {
@@ -19,6 +86,7 @@ pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     if !path.is_file() {
         return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
     }
+    let _ = std::fs::remove_file(undo_log_path(path));
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     Ok(conn)
@@ -495,9 +563,8 @@ pub fn update_text_with_undo(
     new_text: &str,
     now_ms: i64,
 ) -> rusqlite::Result<std::path::PathBuf> {
-    let log_path = undo_log_path(db_path);
-    update_text_impl(conn, target, new_text, now_ms, Some(&log_path), None)?;
-    Ok(log_path)
+    update_text_impl(conn, target, new_text, now_ms, Some(db_path), None)?;
+    Ok(undo_log_path(db_path))
 }
 
 pub fn save_draft(
@@ -508,14 +575,7 @@ pub fn save_draft(
     replacement: &str,
     now: i64,
 ) -> rusqlite::Result<()> {
-    update_text_impl(
-        conn,
-        target,
-        replacement,
-        now,
-        Some(&undo_log_path(path)),
-        Some(original),
-    )
+    update_text_impl(conn, target, replacement, now, Some(path), Some(original))
 }
 
 pub fn undo_log_path(db_path: &Path) -> std::path::PathBuf {
@@ -526,17 +586,48 @@ pub fn undo_log_path(db_path: &Path) -> std::path::PathBuf {
     db_path.with_file_name(format!("{file_name}.undo.jsonl"))
 }
 
+pub(crate) struct PendingUndo {
+    target: TextTarget,
+    kind: String,
+    time_ms: i64,
+    old_value: String,
+}
+
+pub(crate) fn commit_undos(db_path: &Path, entries: &[PendingUndo]) {
+    let _ = std::fs::remove_file(undo_log_path(db_path));
+    for entry in entries {
+        let _ = append_undo_entry(
+            db_path,
+            entry.time_ms,
+            &entry.target,
+            &entry.kind,
+            &entry.old_value,
+        );
+    }
+}
+
 fn update_text_impl(
     conn: &Connection,
     target: &TextTarget,
     new_text: &str,
     now_ms: i64,
-    undo_log: Option<&Path>,
+    undo_db: Option<&Path>,
     expected: Option<&str>,
 ) -> rusqlite::Result<()> {
+    let db_path = undo_db
+        .map(Path::to_path_buf)
+        .or_else(|| conn.path().map(PathBuf::from));
+    let stamps = db_path.as_deref().map(capture_stamps);
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    update_text_in_tx(&tx, target, new_text, now_ms, undo_log, expected)?;
-    tx.commit()
+    let pending = update_text_in_tx(&tx, target, new_text, now_ms, expected)?;
+    tx.commit()?;
+    if let Some(db) = undo_db {
+        commit_undos(db, &pending);
+    }
+    if let Some(stamps) = stamps {
+        finish_write(conn, &stamps);
+    }
+    Ok(())
 }
 
 pub(crate) fn update_text_in_tx(
@@ -544,9 +635,9 @@ pub(crate) fn update_text_in_tx(
     target: &TextTarget,
     new_text: &str,
     now_ms: i64,
-    undo_log: Option<&Path>,
     expected: Option<&str>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<PendingUndo>> {
+    let mut pending = Vec::new();
     match target {
         TextTarget::UserMessage { message_id } => {
             let (mtype, raw): (String, String) = tx.query_row(
@@ -559,17 +650,19 @@ pub(crate) fn update_text_in_tx(
             }
             let (serialized, old_value) =
                 replace_field_getting_old(&raw, "text", new_text, expected)?;
-            if let Some(log_path) = undo_log {
-                append_undo_entry(log_path, now_ms, target, &mtype, &old_value)?;
-            }
             let changed = tx.execute(
-                "UPDATE session_message SET data = ?1, time_updated = ?2 \
-                 WHERE id = ?3 AND type = 'user'",
-                params![serialized, now_ms, message_id],
+                "UPDATE session_message SET data = ?1 WHERE id = ?2 AND type = 'user'",
+                params![serialized, message_id],
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            pending.push(PendingUndo {
+                target: target.clone(),
+                kind: mtype,
+                time_ms: now_ms,
+                old_value,
+            });
         }
         TextTarget::AssistantPart {
             message_id,
@@ -585,17 +678,20 @@ pub(crate) fn update_text_in_tx(
             }
             let (serialized, old_value) =
                 replace_field_getting_old(&raw, "text", new_text, expected)?;
-            if let Some(log_path) = undo_log {
-                append_undo_entry(log_path, now_ms, target, &ptype, &old_value)?;
-            }
             let changed = tx.execute(
-                "UPDATE session_part SET data = ?1, time_updated = ?2 \
-                 WHERE message_id = ?3 AND ordinal = ?4 AND type IN ('text', 'reasoning')",
-                params![serialized, now_ms, message_id, ordinal],
+                "UPDATE session_part SET data = ?1 \
+                 WHERE message_id = ?2 AND ordinal = ?3 AND type IN ('text', 'reasoning')",
+                params![serialized, message_id, ordinal],
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            pending.push(PendingUndo {
+                target: target.clone(),
+                kind: ptype,
+                time_ms: now_ms,
+                old_value,
+            });
         }
         TextTarget::CompactionSummary { message_id } => {
             let (mtype, raw): (String, String) = tx.query_row(
@@ -608,20 +704,22 @@ pub(crate) fn update_text_in_tx(
             }
             let (serialized, old_value) =
                 replace_field_getting_old(&raw, "summary", new_text, expected)?;
-            if let Some(log_path) = undo_log {
-                append_undo_entry(log_path, now_ms, target, &mtype, &old_value)?;
-            }
             let changed = tx.execute(
-                "UPDATE session_message SET data = ?1, time_updated = ?2 \
-                 WHERE id = ?3 AND type = 'compaction'",
-                params![serialized, now_ms, message_id],
+                "UPDATE session_message SET data = ?1 WHERE id = ?2 AND type = 'compaction'",
+                params![serialized, message_id],
             )?;
             if changed != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            pending.push(PendingUndo {
+                target: target.clone(),
+                kind: mtype,
+                time_ms: now_ms,
+                old_value,
+            });
         }
     }
-    Ok(())
+    Ok(pending)
 }
 
 fn corrupt_json_error() -> rusqlite::Error {
@@ -637,8 +735,8 @@ fn replace_field_getting_old(
     new_value: &str,
     expected: Option<&str>,
 ) -> rusqlite::Result<(String, String)> {
-    let mut data: Value = serde_json::from_str(raw).map_err(|_| corrupt_json_error())?;
-    let obj = data.as_object_mut().ok_or_else(corrupt_json_error)?;
+    let data: Value = serde_json::from_str(raw).map_err(|_| corrupt_json_error())?;
+    let obj = data.as_object().ok_or_else(corrupt_json_error)?;
     let old_value = obj
         .get(field)
         .and_then(Value::as_str)
@@ -647,19 +745,187 @@ fn replace_field_getting_old(
     if expected.is_some_and(|s| s != old_value) {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
-    obj.insert(field.to_string(), Value::String(new_value.to_string()));
-    let serialized = serde_json::to_string(&data).map_err(|_| corrupt_json_error())?;
-    Ok((serialized, old_value))
+    if obj.get(field).and_then(Value::as_str) == Some(new_value) {
+        return Ok((raw.to_string(), old_value));
+    }
+    let (span, closing) = field_span(raw, field);
+    if let Some((start, end)) = span {
+        let mut out = String::with_capacity(raw.len() + new_value.len());
+        out.push_str(&raw[..start]);
+        out.push_str(&encode_string(new_value, &raw[start..end]));
+        out.push_str(&raw[end..]);
+        return Ok((out, old_value));
+    }
+    let Some((close, members)) = closing else {
+        return Err(corrupt_json_error());
+    };
+    let insert_at = raw[..close].trim_end().len();
+    let mut out = String::with_capacity(raw.len() + new_value.len() + field.len() + 5);
+    out.push_str(&raw[..insert_at]);
+    if members {
+        out.push(',');
+    }
+    out.push('"');
+    out.push_str(field);
+    out.push_str("\":");
+    out.push_str(&encode_string(new_value, ""));
+    out.push_str(&raw[insert_at..]);
+    Ok((out, old_value))
+}
+
+fn json_string_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if bytes.get(i) == Some(&b'"') {
+        return json_string_end(bytes, i);
+    }
+    if matches!(bytes.get(i), Some(b'{' | b'[')) {
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => i = json_string_end(bytes, i)?,
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    i += 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
+    {
+        i += 1;
+    }
+    Some(i)
+}
+
+fn field_span(raw: &str, field: &str) -> (Option<(usize, usize)>, Option<(usize, bool)>) {
+    let bytes = raw.as_bytes();
+    let Some(mut i) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return (None, None);
+    };
+    if bytes.get(i) != Some(&b'{') {
+        return (None, None);
+    }
+    i += 1;
+    let mut found = None;
+    let mut members = false;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'}') {
+            return (found, Some((i, members)));
+        }
+        let Some(key_end) = json_string_end(bytes, i) else {
+            return (found, None);
+        };
+        let Ok(key) = serde_json::from_str::<String>(&raw[i..key_end]) else {
+            return (found, None);
+        };
+        members = true;
+        i = key_end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            return (found, None);
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        let Some(end) = skip_json_value(bytes, start) else {
+            return (found, None);
+        };
+        if key == field {
+            found = Some((start, end));
+        }
+        i = end;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return (found, Some((i, members))),
+            _ => return (found, None),
+        }
+    }
+}
+
+fn encode_string(value: &str, original: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let esc_unicode = original.contains("\\u");
+    let esc_slash = original.contains("\\/");
+    let upper = original
+        .as_bytes()
+        .windows(6)
+        .any(|w| w[0] == b'\\' && w[1] == b'u' && w[2..6].iter().any(u8::is_ascii_uppercase));
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '/' if esc_slash => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = if upper {
+                    write!(out, "\\u{:04X}", c as u32)
+                } else {
+                    write!(out, "\\u{:04x}", c as u32)
+                };
+            }
+            c if esc_unicode && !c.is_ascii() => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    let _ = if upper {
+                        write!(out, "\\u{unit:04X}")
+                    } else {
+                        write!(out, "\\u{unit:04x}")
+                    };
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn append_undo_entry(
-    log_path: &Path,
+    db_path: &Path,
     now_ms: i64,
     target: &TextTarget,
     record_type: &str,
     old_value: &str,
 ) -> rusqlite::Result<()> {
-    use std::io::Write;
     let (table, id, ordinal, field) = match target {
         TextTarget::UserMessage { message_id } => ("session_message", message_id, None, "text"),
         TextTarget::CompactionSummary { message_id } => {
@@ -670,24 +936,57 @@ fn append_undo_entry(
             ordinal,
         } => ("session_part", message_id, Some(*ordinal), "text"),
     };
-    let entry = serde_json::json!({
-        "time_ms": now_ms,
-        "table": table,
-        "id": id,
-        "ordinal": ordinal,
-        "type": record_type,
-        "field": field,
-        "old_value": old_value,
-    });
-    let line = serde_json::to_string(&entry).map_err(|_| corrupt_json_error())?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .map_err(undo_io_error)?;
-    writeln!(file, "{line}").map_err(undo_io_error)?;
-    file.flush().map_err(undo_io_error)?;
+    let entry = UndoEntry {
+        key: history_key(db_path),
+        time_ms: now_ms,
+        table,
+        id: id.clone(),
+        ordinal,
+        kind: record_type.to_string(),
+        field,
+        old_value: old_value.to_string(),
+    };
+    let size = entry.old_value.len() + 256;
+    let queue = history_queue();
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0.push_back(entry);
+    guard.1 += size;
+    while guard.1 > HISTORY_LIMIT && guard.0.len() > 1 {
+        if let Some(old) = guard.0.pop_front() {
+            guard.1 = guard.1.saturating_sub(old.old_value.len() + 256);
+        }
+    }
     Ok(())
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+pub(crate) fn capture_stamps(db_path: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let paths = [
+        db_path.to_path_buf(),
+        sidecar(db_path, "-wal"),
+        sidecar(db_path, "-shm"),
+    ];
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            let modified = std::fs::metadata(&p).ok()?.modified().ok()?;
+            Some((p, modified))
+        })
+        .collect()
+}
+
+pub(crate) fn finish_write(conn: &Connection, stamps: &[(PathBuf, SystemTime)]) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    for (path, modified) in stamps {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = file.set_modified(*modified);
+        }
+    }
 }
 
 fn undo_io_error(error: std::io::Error) -> rusqlite::Error {
@@ -1239,7 +1538,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mtype, "compaction");
-        assert_eq!(updated, 777);
+        assert_eq!(updated, 0);
         let messages = load_messages(&f.conn, "s1").unwrap();
         assert_eq!(messages[0].role, "compaction");
         assert_eq!(messages[0].parts[0].text, new_summary);
@@ -1404,7 +1703,7 @@ mod tests {
 
     // Task 3 tests
     #[test]
-    fn update_user_text_preserves_fields_and_bumps_updated() {
+    fn update_user_text_preserves_fields_and_keeps_timestamps() {
         let f = fixture();
         add_session(&f.conn, "s1", "Test", "C:/x", 1);
         add_message(
@@ -1436,7 +1735,7 @@ mod tests {
             .unwrap();
         assert_eq!(mtype, "user");
         assert_eq!(seq, 7);
-        assert_eq!(updated, 9999);
+        assert_eq!(updated, 0);
     }
 
     #[test]
@@ -1478,7 +1777,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(updated, 8888);
+        assert_eq!(updated, 0);
     }
 
     #[test]
@@ -1541,7 +1840,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(updated, 4242);
+        assert_eq!(updated, 0);
 
         assert!(update_text(&f.conn, &tool, "x", 1).is_err());
         assert!(update_text(&f.conn, &system, "x", 1).is_err());
@@ -1630,6 +1929,189 @@ mod tests {
         assert!(result.is_err());
         locker.execute_batch("ROLLBACK;").unwrap();
         assert_eq!(message_data(&f.conn, "u1")["text"], "eski");
+    }
+
+    #[test]
+    fn raw_field_edit_preserves_json_formatting() {
+        let raw = "{\n  \"time\": {\"text\": \"nested\"},\n  \"text\" : \"old \\\"x\\\" \",\n  \"files\": [{\"text\":\"y\"}],\n  \"note\": \"\\u00e9\"\n}";
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed["text"], "old \"x\" ");
+        let new_text = "yeni\n\"tırnak\" \\ İ";
+        let (out, old) = replace_field_getting_old(raw, "text", new_text, None).unwrap();
+        assert_eq!(old, "old \"x\" ");
+        let literal = serde_json::to_string(new_text).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "{{\n  \"time\": {{\"text\": \"nested\"}},\n  \"text\" : {literal},\n  \"files\": [{{\"text\":\"y\"}}],\n  \"note\": \"\\u00e9\"\n}}"
+            )
+        );
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["text"], new_text);
+        assert_eq!(parsed["time"]["text"], "nested");
+
+        let (escaped, _) =
+            replace_field_getting_old(r#"{"text":"\u00e9"}"#, "text", "ş", None).unwrap();
+        assert_eq!(escaped, r#"{"text":"\u015f"}"#);
+        let (upper, _) =
+            replace_field_getting_old(r#"{"text":"\u00E9"}"#, "text", "ş", None).unwrap();
+        assert_eq!(upper, r#"{"text":"\u015F"}"#);
+        let (slash, _) =
+            replace_field_getting_old(r#"{"text":"a\/b"}"#, "text", "c/d", None).unwrap();
+        assert_eq!(slash, r#"{"text":"c\/d"}"#);
+
+        let (dup, old) =
+            replace_field_getting_old(r#"{"text":"a","k":1,"text":"b"}"#, "text", "c", Some("b"))
+                .unwrap();
+        assert_eq!(old, "b");
+        assert_eq!(dup, r#"{"text":"a","k":1,"text":"c"}"#);
+        assert!(matches!(
+            replace_field_getting_old(r#"{"text":"b"}"#, "text", "c", Some("a")),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+
+        let (non_string, _) =
+            replace_field_getting_old(r#"{"text":5,"k":1}"#, "text", "x", None).unwrap();
+        assert_eq!(non_string, r#"{"text":"x","k":1}"#);
+        let (missing, old) = replace_field_getting_old(r#"{"k":1}"#, "text", "x", None).unwrap();
+        assert_eq!(old, "");
+        assert_eq!(missing, r#"{"k":1,"text":"x"}"#);
+        let (empty, _) = replace_field_getting_old("{\n}", "text", "x", None).unwrap();
+        assert_eq!(empty, "{\"text\":\"x\"\n}");
+        let (same, old) =
+            replace_field_getting_old(r#"{ "text" : "aynı" }"#, "text", "aynı", None).unwrap();
+        assert_eq!(old, "aynı");
+        assert_eq!(same, r#"{ "text" : "aynı" }"#);
+        let (escaped_key, old) =
+            replace_field_getting_old(r#"{"te\u0078t":"old","z":2}"#, "text", "new", None).unwrap();
+        assert_eq!(old, "old");
+        assert_eq!(escaped_key, r#"{"te\u0078t":"new","z":2}"#);
+    }
+
+    #[test]
+    fn edit_preserves_json_formatting_and_row_timestamps() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 111);
+        let user_raw = "{\n  \"time\": {\"created\": 1700},\n  \"text\": \"eski\",\n  \"files\": [{\"path\": \"a.txt\"}]\n}";
+        add_message(&f.conn, "u1", "s1", "user", 7, user_raw);
+        add_message(
+            &f.conn,
+            "a1",
+            "s1",
+            "assistant",
+            8,
+            r#"{"time":{"created":5}}"#,
+        );
+        let part_raw = "{\n  \"type\": \"text\",\n  \"text\": \"eski parça\",\n  \"native\": {\"b\": 2, \"a\": 1}\n}";
+        add_part(&f.conn, "a1", "s1", 0, "text", part_raw);
+        f.conn
+            .execute_batch(
+                "UPDATE session_message SET time_created=3, time_updated=4 WHERE id='u1'; \
+                 UPDATE session_part SET time_created=5, time_updated=6 WHERE message_id='a1';",
+            )
+            .unwrap();
+        let user = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        let part = TextTarget::AssistantPart {
+            message_id: "a1".into(),
+            ordinal: 0,
+        };
+
+        save_draft(&f.conn, &f.path, &user, "eski", "yeni", 9999).unwrap();
+        save_draft(&f.conn, &f.path, &part, "eski parça", "yeni parça", 9999).unwrap();
+
+        let after_user: String = f
+            .conn
+            .query_row("SELECT data FROM session_message WHERE id='u1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(after_user, user_raw.replace("\"eski\"", "\"yeni\""));
+        let after_part: String = f
+            .conn
+            .query_row(
+                "SELECT data FROM session_part WHERE message_id='a1' AND ordinal=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            after_part,
+            part_raw.replace("\"eski parça\"", "\"yeni parça\"")
+        );
+        let (created, updated): (i64, i64) = f
+            .conn
+            .query_row(
+                "SELECT time_created, time_updated FROM session_message WHERE id='u1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((created, updated), (3, 4));
+        let (created, updated): (i64, i64) = f
+            .conn
+            .query_row(
+                "SELECT time_created, time_updated FROM session_part WHERE message_id='a1' AND ordinal=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((created, updated), (5, 6));
+        let session_updated: i64 = f
+            .conn
+            .query_row(
+                "SELECT time_updated FROM session_v2 WHERE id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_updated, 111);
+    }
+
+    #[test]
+    fn save_checkpoints_wal_and_preserves_file_times() {
+        let f = fixture();
+        f.conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"eski"}"#);
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let paths = [
+            f.path.clone(),
+            sidecar(&f.path, "-wal"),
+            sidecar(&f.path, "-shm"),
+        ];
+        let mut stamps = Vec::new();
+        for path in &paths {
+            if path.exists() {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(past)
+                    .unwrap();
+                stamps.push((
+                    path.clone(),
+                    std::fs::metadata(path).unwrap().modified().unwrap(),
+                ));
+            }
+        }
+        assert!(stamps.len() >= 2, "WAL mode should create sidecars");
+
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        update_text(&f.conn, &target, "yeni", 1234).unwrap();
+
+        for (path, modified) in &stamps {
+            let actual = std::fs::metadata(path).unwrap().modified().unwrap();
+            assert_eq!(actual, *modified, "mtime changed for {}", path.display());
+        }
+        let wal_len = std::fs::metadata(sidecar(&f.path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0, "WAL should be checkpointed empty");
+        assert_eq!(message_data(&f.conn, "u1")["text"], "yeni");
     }
 
     #[test]
@@ -1761,28 +2243,22 @@ mod tests {
         update_text_with_undo(&f.conn, &f.path, &summary, "yeni özet", 30).unwrap();
 
         assert_eq!(log_path, f.path.with_file_name("opencode.db.undo.jsonl"));
-        let content = std::fs::read_to_string(&log_path).unwrap();
-        let lines: Vec<Value> = content
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0]["table"], "session_message");
-        assert_eq!(lines[0]["id"], "u1");
-        assert_eq!(lines[0]["field"], "text");
-        assert_eq!(lines[0]["old_value"], "eski kullanıcı");
-        assert_eq!(lines[0]["time_ms"], 10);
-        assert_eq!(lines[1]["table"], "session_part");
-        assert_eq!(lines[1]["id"], "a1");
-        assert_eq!(lines[1]["ordinal"], 0);
-        assert_eq!(lines[1]["type"], "reasoning");
-        assert_eq!(lines[1]["field"], "text");
-        assert_eq!(lines[1]["old_value"], "eski düşünce");
-        assert_eq!(lines[2]["table"], "session_message");
-        assert_eq!(lines[2]["id"], "c1");
-        assert_eq!(lines[2]["type"], "compaction");
-        assert_eq!(lines[2]["field"], "summary");
-        assert_eq!(lines[2]["old_value"], "eski özet");
+        assert!(
+            !log_path.exists(),
+            "undo must stay out of the database folder"
+        );
+        assert_eq!(
+            version_history(&f.path, &user),
+            vec![(10, "eski kullanıcı".to_string())]
+        );
+        assert_eq!(
+            version_history(&f.path, &reasoning),
+            vec![(20, "eski düşünce".to_string())]
+        );
+        assert_eq!(
+            version_history(&f.path, &summary),
+            vec![(30, "eski özet".to_string())]
+        );
         assert_eq!(message_data(&f.conn, "u1")["text"], "yeni kullanıcı");
         assert_eq!(part_data(&f.conn, "a1", 0)["text"], "yeni düşünce");
         assert_eq!(message_data(&f.conn, "c1")["summary"], "yeni özet");
@@ -1796,7 +2272,10 @@ mod tests {
         assert!(!missing.exists());
 
         let f = fixture();
+        let legacy = undo_log_path(&f.path);
+        std::fs::write(&legacy, "legacy old text").unwrap();
         let conn = open_db(&f.path).unwrap();
+        assert!(!legacy.exists());
         let timeout: i64 = conn
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();

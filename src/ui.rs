@@ -1123,6 +1123,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     .show(ui, |ui| {
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut app.message_search)
+                                .id(egui::Id::unique("message_search"))
                                 .hint_text("Search text or ID · Ctrl+F")
                                 .desired_width(width - 18.0)
                                 .frame(Frame::NONE),
@@ -1156,6 +1157,37 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ui.add_space(2.);
             }
             let filtered = app.filtered_indices();
+            if !app.message_search.trim().is_empty() {
+                let total = app.search_hits.len();
+                let current = app.search_current;
+                let mut nav = 0i32;
+                if ctx.memory(|m| m.has_focus(egui::Id::unique("message_search"))) {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        nav = -1;
+                    }
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                        nav = 1;
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let label = if total == 0 {
+                        "0 matches".to_string()
+                    } else {
+                        format!("{} / {} matches", current + 1, total)
+                    };
+                    ui.label(RichText::new(label).size(11.5).color(p.text_muted));
+                    if action_button(ui, "Prev", total > 0, ButtonKind::Compact).clicked() {
+                        nav = -1;
+                    }
+                    if action_button(ui, "Next", total > 0, ButtonKind::Compact).clicked() {
+                        nav = 1;
+                    }
+                    ui.label(RichText::new("Up/Down arrows").size(11.0).color(p.text_muted));
+                });
+                if nav != 0 {
+                    app.step_search(nav as isize);
+                }
+            }
             ui.add_space(6.0);
             if total_count == 0 {
                 centered_message(ui, "No messages to show in this session.");
@@ -1165,7 +1197,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 centered_message(ui, "No messages match your search.");
                 return;
             }
-            let scroll_to_bottom = app.pending_scroll_to_bottom;
+            let scroll_target = app.pending_scroll_message.take();
+            let scroll_to_bottom = app.pending_scroll_to_bottom && scroll_target.is_none();
             egui::ScrollArea::vertical()
                 .id_salt(("messages", app.message_scroll_generation))
                 .stick_to_bottom(true)
@@ -1183,6 +1216,25 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     } else {
                         app.heights.first_visible(view.min.y - 300.)
                     };
+                    if let Some(target) = &scroll_target {
+                        if let Some((row, _)) = groups
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &(i, len))| {
+                                app.messages[i..i + len].iter().any(|m| &m.id == target)
+                            })
+                        {
+                            let y = app.heights.offset(row);
+                            let height = app.heights.rows.get(row).copied().unwrap_or(0.).max(60.);
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min + egui::vec2(0., y),
+                                    egui::vec2(ui.available_width(), height),
+                                ),
+                                Some(egui::Align::Center),
+                            );
+                        }
+                    }
                     let mut y = app.heights.offset(first);
                     ui.add_space(y);
                     for (row, &(i, len)) in groups.iter().enumerate().skip(first) {
@@ -1236,6 +1288,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             if scroll_to_bottom {
                 ctx.request_discard("Open at measured bottom");
+                app.pending_scroll_to_bottom = false;
+            } else if scroll_target.is_some() {
                 app.pending_scroll_to_bottom = false;
             }
         });
@@ -1440,6 +1494,51 @@ fn draw_message_card(
     (cut, delete)
 }
 
+fn draw_searchable_text(
+    ui: &mut egui::Ui,
+    app: &EditorApp,
+    text: &str,
+    size: f32,
+    color: Color32,
+    p: &Palette,
+) {
+    let query = app.message_search.trim();
+    let ranges = if query.is_empty() {
+        Vec::new()
+    } else {
+        EditorApp::search_ranges(text, query)
+    };
+    if ranges.is_empty() {
+        ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
+        return;
+    }
+    let font = egui::FontId::proportional(size);
+    let normal = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let hit = egui::TextFormat {
+        font_id: font,
+        color: p.text_main,
+        background: p.amber_bg,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut last = 0;
+    for (start, end) in ranges {
+        if start > last {
+            job.append(&text[last..start], 0., normal.clone());
+        }
+        job.append(&text[start..end], 0., hit.clone());
+        last = end;
+    }
+    if last < text.len() {
+        job.append(&text[last..], 0., normal);
+    }
+    ui.add(egui::Label::new(job).wrap());
+}
+
 fn draw_parts(
     ui: &mut egui::Ui,
     app: &EditorApp,
@@ -1455,9 +1554,7 @@ fn draw_parts(
         }
         ui.push_id((&msg.id, index), |ui| {
             if part.editable {
-                ui.add(
-                    egui::Label::new(RichText::new(&part.text).size(15.).color(p.text_main)).wrap(),
-                );
+                draw_searchable_text(ui, app, &part.text, 15., p.text_main, p);
                 ui.add_space(4.0);
                 let target = EditorApp::part_target(msg, part);
                 let is_current = app
@@ -1501,12 +1598,7 @@ fn draw_parts(
                         if part.text.trim().is_empty() {
                             ui.label(RichText::new("(empty)").size(11.5).color(p.text_muted));
                         } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&part.text).size(12.0).color(p.text_muted),
-                                )
-                                .wrap(),
-                            );
+                            draw_searchable_text(ui, app, &part.text, 12., p.text_muted, p);
                         }
                     });
             }

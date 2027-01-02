@@ -68,6 +68,9 @@ pub struct EditorApp {
     pub editing: Option<EditState>,
     pub edit_generation: u64,
     pub message_search: String,
+    pub search_hits: Vec<usize>,
+    pub search_current: usize,
+    pub pending_scroll_message: Option<String>,
     pub status: String,
     pub status_is_error: bool,
     pub last_backup: Option<PathBuf>,
@@ -160,6 +163,9 @@ impl EditorApp {
             editing: None,
             edit_generation: 0,
             message_search: String::new(),
+            search_hits: Vec::new(),
+            search_current: 0,
+            pending_scroll_message: None,
             status: "Ready. Select a session on the left.".to_string(),
             status_is_error: false,
             last_backup: None,
@@ -441,6 +447,9 @@ impl EditorApp {
         self.show_details = false;
         self.editing = None;
         self.message_search.clear();
+        self.search_hits.clear();
+        self.search_current = 0;
+        self.pending_scroll_message = None;
         self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
         self.pending_scroll_to_bottom = true;
         true
@@ -524,6 +533,9 @@ impl EditorApp {
         self.heights.reset(0);
         self.loaded_version = None;
         self.message_search.clear();
+        self.search_hits.clear();
+        self.search_current = 0;
+        self.pending_scroll_message = None;
         self.ai.close_panel();
     }
 
@@ -600,25 +612,34 @@ impl EditorApp {
         {
             return indices.clone();
         }
+        let query_changed = self.matches.as_ref().is_none_or(|(query, _)| query != trimmed);
         let q_turkish = fold_turkish(trimmed);
         let q_plain = trimmed.to_lowercase();
+        let mut hits = Vec::new();
         let indices: Vec<_> = self
             .messages
             .iter()
             .enumerate()
-            .filter(|(_, msg)| {
-                if trimmed.is_empty() {
-                    return true;
+            .filter_map(|(i, msg)| {
+                if !trimmed.is_empty() {
+                    let haystacks = std::iter::once(msg.id.as_str())
+                        .chain(std::iter::once(role_label(&msg.role)))
+                        .chain(msg.parts.iter().map(|part| part.text.as_str()));
+                    let matched = haystacks.into_iter().any(|text| {
+                        fold_turkish(text).contains(&q_turkish)
+                            || text.to_lowercase().contains(&q_plain)
+                    });
+                    if !matched {
+                        return None;
+                    }
+                    for part in &msg.parts {
+                        for _ in 0..Self::search_ranges(&part.text, trimmed).len() {
+                            hits.push(i);
+                        }
+                    }
                 }
-                let haystacks = std::iter::once(msg.id.as_str())
-                    .chain(std::iter::once(role_label(&msg.role)))
-                    .chain(msg.parts.iter().map(|part| part.text.as_str()));
-                haystacks.into_iter().any(|text| {
-                    fold_turkish(text).contains(&q_turkish)
-                        || text.to_lowercase().contains(&q_plain)
-                })
+                Some(i)
             })
-            .map(|(i, _)| i)
             .collect();
         self.groups = indices
             .chunk_by(|&a, &b| {
@@ -629,9 +650,65 @@ impl EditorApp {
             .map(|group| (group[0], group.len()))
             .collect();
         self.heights.reset(self.groups.len());
+        self.search_hits = hits;
+        if query_changed {
+            self.search_current = 0;
+            self.pending_scroll_message =(self.search_hits.first())
+                .and_then(|&i| self.messages.get(i))
+                .map(|m| m.id.clone());
+        }
+        self.search_current = self
+            .search_current
+            .min(self.search_hits.len().saturating_sub(1));
         let result: std::sync::Arc<[usize]> = indices.into();
         self.matches = Some((trimmed.into(), result.clone()));
         result
+    }
+
+    pub(crate) fn search_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+        let query = fold_turkish(query.trim());
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut folded = String::new();
+        let mut map = Vec::new();
+        for (start, ch) in text.char_indices() {
+            let piece: String = match ch {
+                'İ' => "i".to_string(),
+                'I' => "ı".to_string(),
+                _ => ch.to_lowercase().collect(),
+            };
+            folded.push_str(&piece);
+            map.extend(std::iter::repeat_n(start, piece.len()));
+        }
+        let mut ranges = Vec::new();
+        let mut cursor = 0;
+        while let Some(offset) = folded[cursor..].find(&query) {
+            let begin = cursor + offset;
+            let end = begin + query.len();
+            let start = map[begin];
+            let stop = if end < map.len() { map[end] } else { text.len() };
+            if stop > start {
+                ranges.push((start, stop));
+            }
+            cursor = end;
+        }
+        ranges
+    }
+
+    pub fn step_search(&mut self, delta: isize) -> bool {
+        let total = self.search_hits.len() as isize;
+        if total == 0 {
+            return false;
+        }
+        let next = (self.search_current as isize + delta).rem_euclid(total) as usize;
+        self.search_current = next;
+        self.pending_scroll_message = self
+            .search_hits
+            .get(next)
+            .and_then(|&i| self.messages.get(i))
+            .map(|m| m.id.clone());
+        true
     }
 
     pub(crate) fn part_target(msg: &MessageItem, part: &PartItem) -> TextTarget {
@@ -1456,6 +1533,77 @@ mod tests {
             crate::library::versions(&app.db_path, &target).unwrap()[0].text,
             "revision two"
         );
+    }
+
+    #[test]
+    fn search_ranges_are_case_insensitive_and_turkish_aware() {
+        assert_eq!(
+            EditorApp::search_ranges("ESP one esp ESP", "esp"),
+            vec![(0, 3), (8, 11), (12, 15)]
+        );
+        let text = "İki ışık IŞIK";
+        let ranges = EditorApp::search_ranges(text, "ışık");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].0..ranges[0].1], "ışık");
+        assert_eq!(&text[ranges[1].0..ranges[1].1], "IŞIK");
+    }
+
+    #[test]
+    fn message_search_counts_hits_and_steps_with_wraparound() {
+        let f = fixture();
+        f.conn
+            .execute(
+                "UPDATE session_message SET data=json_set(data,'$.text','ESP one esp ESP') WHERE id='u1'",
+                [],
+            )
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.message_search = "esp".into();
+        let hits = app.filtered_messages();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(app.search_hits.len(), 3);
+        assert_eq!(app.search_current, 0);
+        assert_eq!(app.pending_scroll_message.as_deref(), Some("u1"));
+        assert!(app.step_search(1));
+        assert_eq!(app.search_current, 1);
+        assert!(app.step_search(-1));
+        assert_eq!(app.search_current, 0);
+        assert!(app.step_search(-1));
+        assert_eq!(app.search_current, 2);
+        app.message_search.clear();
+        assert_eq!(app.filtered_messages().len(), 2);
+        assert!(app.search_hits.is_empty());
+        assert_eq!(app.search_current, 0);
+    }
+
+    #[test]
+    fn message_search_highlights_hits_and_shows_the_count() {
+        let f = fixture();
+        f.conn
+            .execute(
+                "UPDATE session_message SET data=json_set(data,'$.text','ESP one esp ESP') WHERE id='u1'",
+                [],
+            )
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.message_search = "esp".into();
+        let ctx = egui::Context::default();
+        crate::ui::set_theme(&ctx, true);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::draw(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("1 / 3 matches"))));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.sections.iter().any(|sec| sec.format.background != egui::Color32::TRANSPARENT))));
     }
 
     #[test]

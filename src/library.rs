@@ -384,7 +384,7 @@ fn draw_view(
                 *index = (*index + 1).min(hits.len() - 1);
             }
             ui.weak(format!(
-                "{} matches · ↑ ↓ to navigate · Enter to open",
+                "{} matches | Up/Down to navigate | Enter to open",
                 hits.len()
             ));
             egui::ScrollArea::vertical()

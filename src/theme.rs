@@ -19,6 +19,28 @@ pub fn save_dark(path: &Path, dark: bool) -> std::io::Result<()> {
     std::fs::write(path, if dark { "dark" } else { "light" })
 }
 
+pub fn backup_keep_path() -> Option<PathBuf> {
+    settings_path().and_then(|p| p.parent().map(|d| d.join("backup_keep")))
+}
+
+pub fn load_backup_keep() -> usize {
+    backup_keep_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| *n <= 100)
+        .unwrap_or(0)
+}
+
+pub fn save_backup_keep(keep: usize) -> std::io::Result<()> {
+    let path = backup_keep_path().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "No settings directory")
+    })?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, keep.to_string())
+}
+
 pub struct Palette {
     pub surface: Color32,
     pub bg_soft: Color32,

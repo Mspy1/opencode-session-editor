@@ -122,6 +122,17 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
                 "Continue",
             )
         }
+        Confirm::DeleteMessage(_) => (
+            "Delete message".to_string(),
+            "Delete this message and its parts?\n\nA database backup is saved first.".to_string(),
+            "Delete",
+        ),
+        Confirm::RestartOpenCode => (
+            "Restart OpenCode".to_string(),
+            "OpenCode will close and reopen. Unsaved work inside OpenCode may be lost. This editor stays open."
+                .to_string(),
+            "Restart",
+        ),
     };
     let mut run = false;
     let modal = egui::Modal::new(egui::Id::unique("confirm_action")).show(ctx, |ui| {
@@ -181,6 +192,117 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
                 app.start_file(FileTask::Cut(path, index), ctx);
             }
         }
+        Confirm::DeleteMessage(id) => {
+            app.start_file(FileTask::DeleteMessage(id), ctx);
+        }
+        Confirm::RestartOpenCode => match crate::process::restart_opencode() {
+            Ok(()) => app.set_status("Restarting OpenCode…"),
+            Err(error) => app.set_error(error),
+        },
+    }
+}
+
+fn model_label(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "-".into();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.into();
+    };
+    let id = value["id"].as_str().unwrap_or(raw);
+    let mut label = match value["providerID"].as_str() {
+        Some(provider) if !provider.is_empty() => format!("{provider}/{id}"),
+        _ => id.to_string(),
+    };
+    if let Some(variant) = value["variant"].as_str() {
+        label.push_str(&format!(" ({variant})"));
+    }
+    label
+}
+
+fn details_modal(app: &mut EditorApp, ctx: &egui::Context) {
+    if !app.show_details {
+        return;
+    }
+    let Some(session) = app.selected_summary().cloned() else {
+        app.show_details = false;
+        return;
+    };
+    let mut close = false;
+    let mut rename = false;
+    let modal = egui::Modal::new(egui::Id::unique("session_details")).show(ctx, |ui| {
+        let p = palette(ui.visuals().dark_mode);
+        ui.set_width(440.);
+        ui.label(RichText::new("Session details").size(15.).strong().color(p.text_main));
+        ui.add_space(8.);
+        egui::Grid::new("session_details_grid")
+            .num_columns(2)
+            .spacing([12., 6.])
+            .show(ui, |ui| {
+                let mut fact = |label: &str, value: String| {
+                    ui.label(RichText::new(label).size(12.).color(p.text_muted));
+                    ui.label(RichText::new(value).size(12.5).color(p.text_main));
+                    ui.end_row();
+                };
+                fact("ID", session.id.clone());
+                fact("Directory", session.directory.clone());
+                fact("Created", format_ms(session.created_ms));
+                fact("Updated", format_ms(session.updated_ms));
+                fact("Status", if session.busy { "Working" } else { "Idle" }.into());
+                fact(
+                    "Agent",
+                    if session.agent.trim().is_empty() { "-".into() } else { session.agent.clone() },
+                );
+                fact("Model", model_label(&session.model));
+                fact("Cost", format!("${:.4}", session.cost));
+                fact(
+                    "Tokens",
+                    format!(
+                        "{} in / {} out / {} reasoning",
+                        session.tokens_input, session.tokens_output, session.tokens_reasoning
+                    ),
+                );
+                if let Some(parent) = &session.parent_id {
+                    fact("Parent ID", parent.clone());
+                }
+            });
+        ui.add_space(10.);
+        ui.label(RichText::new("Title").size(12.).color(p.text_muted));
+        ui.add(egui::TextEdit::singleline(&mut app.title_buffer).desired_width(f32::INFINITY));
+        if session.busy {
+            ui.label(
+                RichText::new("Session is working. Wait for the turn to finish before renaming.")
+                    .size(11.5)
+                    .color(p.amber),
+            );
+        }
+        ui.add_space(10.);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let changed = app.title_buffer.trim() != session.title.trim();
+            if action_button(
+                ui,
+                "Rename",
+                changed && !session.busy && !app.is_saving(),
+                ButtonKind::Primary(84.),
+            )
+            .clicked()
+            {
+                rename = true;
+            }
+            if secondary_button(ui, "Close", true) {
+                close = true;
+            }
+        });
+    });
+    if modal.should_close() {
+        close = true;
+    }
+    if close {
+        app.show_details = false;
+    }
+    if rename && app.rename_selected() {
+        app.show_details = false;
     }
 }
 
@@ -281,6 +403,8 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut append = false;
     let mut markdown = false;
     let mut backup = false;
+    let mut restart_opencode = false;
+    let mut backup_keep_change: Option<usize> = None;
 
     egui::Panel::top("topbar")
         .frame(
@@ -421,12 +545,19 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     if !app.sidebar_backups {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !app.session_selection.is_empty() {
-                                delete_clicked =
-                                    action_button(ui, "Delete", can_reload, ButtonKind::Danger)
-                                        .on_hover_text(
-                                            "Delete selected sessions · Ctrl+click to select multiple",
-                                        )
-                                        .clicked();
+                                let busy = app.any_selected_busy();
+                                delete_clicked = action_button(
+                                    ui,
+                                    "Delete",
+                                    can_reload && !busy,
+                                    ButtonKind::Danger,
+                                )
+                                .on_hover_text(if busy {
+                                    "Wait for the active turn to finish"
+                                } else {
+                                    "Delete selected sessions · Ctrl+click to select multiple"
+                                })
+                                .clicked();
                             }
                             ui.menu_button("Transfer", |ui| {
                                 let can_export = app.selected_session.is_some() && can_reload;
@@ -449,12 +580,15 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 append = secondary_button(ui, "Append to end", can_export);
                                 ui.separator();
                                 backup = secondary_button(ui, "Back up database", can_reload);
+                                restart_opencode =
+                                    secondary_button(ui, "Restart OpenCode", can_reload);
                                 if export_clicked
                                     || import_clicked
                                     || tail_export
                                     || append
                                     || markdown
                                     || backup
+                                    || restart_opencode
                                 {
                                     ui.close();
                                 }
@@ -481,6 +615,21 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .size(12.)
                         .color(p.text_muted),
                     );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Keep last").size(11.5).color(p.text_muted));
+                        let mut keep = app.backup_keep;
+                        if ui
+                            .add_enabled(
+                                !app.file_busy(),
+                                egui::DragValue::new(&mut keep).range(0..=100),
+                            )
+                            .on_hover_text("Older backups are removed automatically; 0 keeps all.")
+                            .changed()
+                        {
+                            backup_keep_change = Some(keep);
+                        }
+                        ui.label(RichText::new("0 = all").size(11.).color(p.text_muted));
+                    });
                     if backups.is_empty() {
                         ui.add_space(8.);
                         ui.weak("No backups found.");
@@ -605,10 +754,13 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                 session.directory, session.id
                                             ));
                                         });
+                                        let (meta, meta_color) = if session.busy {
+                                            (format!("Working · {}", format_ms(session.updated_ms)), p.amber)
+                                        } else {
+                                            (format_ms(session.updated_ms), p.text_muted)
+                                        };
                                         ui.label(
-                                            RichText::new(format_ms(session.updated_ms))
-                                                .size(11.0)
-                                                .color(p.text_muted),
+                                            RichText::new(meta).size(11.0).color(meta_color),
                                         );
                                     });
                                 let response = ui.interact(
@@ -648,11 +800,17 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     if let Some(id) = toggled_session {
         app.toggle_session_selection(&id, &ctx);
     }
+    if let Some(keep) = backup_keep_change {
+        app.set_backup_keep(keep);
+    }
     if let Some(path) = delete_backup {
         app.confirm = Some(Confirm::DeleteBackup(path));
     }
     if delete_clicked && !app.session_selection.is_empty() {
         app.confirm = Some(Confirm::DeleteSessions(app.session_selection.clone()));
+    }
+    if restart_opencode {
+        app.confirm = Some(Confirm::RestartOpenCode);
     }
     if backup {
         app.start_file(FileTask::Backup, &ctx);
@@ -844,8 +1002,15 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         ui.add_space(6.0);
 
                         let dirty = app.has_unsaved_changes();
+                        let busy = app.selected_busy();
                         if saving {
                             ui.label(RichText::new("Saving...").size(12.0).color(p.amber));
+                        } else if busy {
+                            ui.label(
+                                RichText::new("Session is working. Wait to save.")
+                                    .size(12.0)
+                                    .color(p.amber),
+                            );
                         } else if dirty {
                             ui.label(RichText::new("Unsaved changes.").size(12.0).color(p.amber));
                         } else {
@@ -857,7 +1022,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            let can_save = dirty && !saving && !app.draft_conflict;
+                            let can_save = dirty && !saving && !app.draft_conflict && !busy;
                             if primary_button(ui, "Save", can_save) || (save_shortcut && can_save) {
                                 save_clicked = true;
                             }
@@ -882,6 +1047,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut pending_edit: Option<(TextTarget, String, String)> = None;
     let mut pending_ai: Option<TextTarget> = None;
     let mut pending_cut = None;
+    let mut pending_delete_message: Option<String> = None;
+    let mut open_details = false;
+    let mut open_link: Option<String> = None;
+    let (parent_link, child_links) = app.session_links();
     egui::CentralPanel::default()
         .frame(
             Frame::NONE
@@ -940,7 +1109,10 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .size(12.0)
                         .color(p.text_muted),
                 );
-                ui.add_space(8.0);
+                if action_button(ui, "Details", true, ButtonKind::Compact).clicked() {
+                    open_details = true;
+                }
+                ui.add_space(4.0);
                 let show_clear = !app.message_search.is_empty();
                 let width = (ui.available_width() - if show_clear { 65. } else { 12. }).max(65.0);
                 Frame::NONE
@@ -964,6 +1136,25 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                     app.pending_scroll_to_bottom = true;
                 }
             });
+            if parent_link.is_some() || !child_links.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((id, title)) = &parent_link {
+                        ui.label(RichText::new("Parent:").size(11.5).color(p.text_muted));
+                        if action_button(ui, title, true, ButtonKind::Compact).clicked() {
+                            open_link = Some(id.clone());
+                        }
+                    }
+                    if !child_links.is_empty() {
+                        ui.label(RichText::new("Subagents:").size(11.5).color(p.text_muted));
+                        for (id, title) in &child_links {
+                            if action_button(ui, title, true, ButtonKind::Compact).clicked() {
+                                open_link = Some(id.clone());
+                            }
+                        }
+                    }
+                });
+                ui.add_space(2.);
+            }
             let filtered = app.filtered_indices();
             ui.add_space(6.0);
             if total_count == 0 {
@@ -1010,7 +1201,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         );
                         let hover = matches!(msg.role.as_str(), "user" | "assistant")
                             && ui.rect_contains_pointer(bounds);
-                        if ui
+                        let (cut, delete) = ui
                             .push_id(&msg.id, |ui| {
                                 draw_message_card(
                                     ui,
@@ -1021,9 +1212,12 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     hover,
                                 )
                             })
-                            .inner
-                        {
+                            .inner;
+                        if cut {
                             pending_cut = Some(i);
+                        }
+                        if let Some(id) = delete {
+                            pending_delete_message = Some(id);
                         }
                         ui.add_space(10.0);
                         let measured = ui.cursor().top() - start;
@@ -1045,6 +1239,16 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.pending_scroll_to_bottom = false;
             }
         });
+    if let Some(id) = open_link {
+        app.open_session(&id, &ctx);
+    }
+    if open_details {
+        app.title_buffer = app
+            .selected_summary()
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        app.show_details = true;
+    }
     if let Some((target, original, label)) = pending_edit {
         app.begin_edit(target, original, label);
         ctx.request_repaint();
@@ -1056,7 +1260,11 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     if let Some(index) = pending_cut {
         app.confirm = Some(Confirm::CutTail(index));
     }
+    if let Some(id) = pending_delete_message {
+        app.confirm = Some(Confirm::DeleteMessage(id));
+    }
 
+    details_modal(app, &ctx);
     confirm_action(app, &ctx);
     if !app.confirm_close && app.confirm.is_none() {
         crate::library::draw(app, &ctx);
@@ -1155,9 +1363,10 @@ fn draw_message_card(
     pending_edit: &mut Option<(TextTarget, String, String)>,
     pending_ai: &mut Option<TextTarget>,
     hover: bool,
-) -> bool {
+) -> (bool, Option<String>) {
     let p = palette(ui.visuals().dark_mode);
     let mut cut = false;
+    let mut delete = None;
     let msg = &group[0];
     let is_editing = group.iter().any(|m| app.is_target_in_message(&m.id));
     let last = group.last().unwrap();
@@ -1187,8 +1396,22 @@ fn draw_message_card(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if hover {
+                        let can = !app.is_saving()
+                            && !app.has_unsaved_changes()
+                            && !app.ai.has_active_apply()
+                            && !app.selected_busy();
+                        if action_button(ui, "Delete", can, ButtonKind::Danger)
+                            .on_hover_text(if group.len() > 1 {
+                                "Delete the main message of this card after taking a backup."
+                            } else {
+                                "Delete this message and its parts after taking a backup."
+                            })
+                            .clicked()
+                        {
+                            delete = Some(last.id.clone());
+                        }
                         cut=action_button(ui,if group.len()>1 {"Export and delete from group start"}else{"Export and delete from here"},
-                            !app.is_saving() && !app.has_unsaved_changes() && !app.ai.has_active_apply(),ButtonKind::Danger)
+                            can,ButtonKind::Danger)
                             .on_hover_text("Exports from this message through the last one. Finish unsaved edits first.")
                             .clicked();
                     } else if is_editing {
@@ -1214,7 +1437,7 @@ fn draw_message_card(
                 !grouped || kind == "text"
             });
         });
-    cut
+    (cut, delete)
 }
 
 fn draw_parts(

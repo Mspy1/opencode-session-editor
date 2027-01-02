@@ -17,6 +17,8 @@ pub enum Confirm {
     DeleteSessions(Vec<String>),
     DeleteBackup(PathBuf),
     CutTail(usize),
+    DeleteMessage(String),
+    RestartOpenCode,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +76,9 @@ pub struct EditorApp {
     pub allow_close: bool,
     pub startup_error: Option<String>,
     pub show_about: bool,
+    pub show_details: bool,
+    pub title_buffer: String,
+    pub backup_keep: usize,
     pub sidebar_backups: bool,
     pub renderer: String,
     pub icon: Option<egui::TextureHandle>,
@@ -163,6 +168,9 @@ impl EditorApp {
             allow_close: false,
             startup_error: None,
             show_about: false,
+            show_details: false,
+            title_buffer: String::new(),
+            backup_keep: 0,
             sidebar_backups: false,
             renderer: String::new(),
             icon: None,
@@ -248,6 +256,7 @@ impl EditorApp {
         };
         if !self.sessions.iter().any(|s| s.id == id) {
             self.selected_session = None;
+            self.show_details = false;
             self.messages.clear();
             self.matches = None;
             self.groups = Arc::default();
@@ -429,6 +438,7 @@ impl EditorApp {
         self.revision = self.revision.wrapping_add(1);
         self.draft_conflict = false;
         self.selected_session = Some(id.to_string());
+        self.show_details = false;
         self.editing = None;
         self.message_search.clear();
         self.message_scroll_generation = self.message_scroll_generation.wrapping_add(1);
@@ -505,6 +515,7 @@ impl EditorApp {
         self.revision = self.revision.wrapping_add(1);
         self.pending_load = None;
         self.selected_session = None;
+        self.show_details = false;
         self.editing = None;
         self.draft_conflict = false;
         self.messages.clear();
@@ -677,6 +688,7 @@ impl EditorApp {
                     && !self.sessions.iter().any(|s| &s.id == selected)
                 {
                     self.selected_session = None;
+                    self.show_details = false;
                     self.messages.clear();
                     self.ai.close_panel();
                     self.matches = None;
@@ -727,6 +739,126 @@ impl EditorApp {
         }
     }
 
+    pub fn selected_summary(&self) -> Option<&SessionSummary> {
+        let id = self.selected_session.as_deref()?;
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn session_busy(&self, id: &str) -> bool {
+        self.sessions
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.busy)
+    }
+
+    pub fn selected_busy(&self) -> bool {
+        self.selected_session
+            .as_deref()
+            .is_some_and(|id| self.session_busy(id))
+    }
+
+    pub fn any_selected_busy(&self) -> bool {
+        self.session_selection
+            .iter()
+            .any(|id| self.session_busy(id))
+    }
+
+    pub fn session_links(&self) -> (Option<(String, String)>, Vec<(String, String)>) {
+        let Some(active) = self.selected_session.as_deref() else {
+            return (None, Vec::new());
+        };
+        let Some(current) = self.sessions.iter().find(|s| s.id == active) else {
+            return (None, Vec::new());
+        };
+        let label = |title: &str| {
+            let title = title.trim();
+            if title.is_empty() {
+                "(untitled)".to_string()
+            } else {
+                title.to_string()
+            }
+        };
+        let parent = current
+            .parent_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .map(|s| (s.id.clone(), label(&s.title)));
+        let children = self
+            .sessions
+            .iter()
+            .filter(|s| s.parent_id.as_deref() == Some(active))
+            .map(|s| (s.id.clone(), label(&s.title)))
+            .collect();
+        (parent, children)
+    }
+
+    pub fn rename_selected(&mut self) -> bool {
+        let Some(id) = self.selected_session.clone() else {
+            return false;
+        };
+        if self.session_busy(&id) {
+            self.set_error("This session is working. Wait for the turn to finish before renaming.");
+            return false;
+        }
+        if self.pending_save.is_some() {
+            self.set_error("Saving is in progress; please wait.");
+            return false;
+        }
+        let title = self.title_buffer.trim().to_string();
+        let now = chrono::Utc::now().timestamp_millis();
+        let Some(conn) = self.conn.as_ref() else {
+            self.set_error("No database connection.");
+            return false;
+        };
+        match crate::db::rename_session(conn, &id, &title, now) {
+            Ok(()) => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    session.title.clone_from(&title);
+                    session.updated_ms = session.updated_ms.max(now);
+                }
+                self.session_matches = None;
+                self.set_status(if title.is_empty() {
+                    "Session title cleared."
+                } else {
+                    "Renamed session."
+                });
+                true
+            }
+            Err(error) => {
+                self.set_error(format!("Could not rename session: {}", friendly_error(&error)));
+                false
+            }
+        }
+    }
+
+    pub fn set_backup_keep(&mut self, keep: usize) {
+        let keep = keep.min(100);
+        if self.backup_keep == keep {
+            return;
+        }
+        self.backup_keep = keep;
+        if let Err(error) = crate::theme::save_backup_keep(keep) {
+            self.set_error(format!("Could not save backup setting: {error}"));
+            return;
+        }
+        if keep > 0 {
+            match crate::db::prune_backups(&self.db_path, keep) {
+                Ok(removed) if removed > 0 => {
+                    self.set_status(format!("Removed {removed} old backup(s)."))
+                }
+                Err(error) => self.set_error(format!("Could not prune backups: {error}")),
+                _ => {}
+            }
+        }
+    }
+
+    fn prune_old_backups(&mut self) -> usize {
+        if self.backup_keep == 0 {
+            return 0;
+        }
+        crate::db::prune_backups(&self.db_path, self.backup_keep).unwrap_or(0)
+    }
+
     pub fn default_export_name(&self) -> String {
         let title = self
             .selected_session
@@ -773,6 +905,16 @@ impl EditorApp {
         }
         if self.has_unsaved_changes() {
             self.warn_unsaved();
+            return false;
+        }
+        let busy = match &task {
+            FileTask::Delete(ids) => ids.iter().any(|id| self.session_busy(id)),
+            FileTask::Cut(..) | FileTask::DeleteMessage(_) => self.selected_busy(),
+            FileTask::Import(_, true) => self.selected_busy(),
+            _ => false,
+        };
+        if busy {
+            self.set_error("This session is working. Wait for the turn to finish.");
             return false;
         }
         let tail = match &task {
@@ -833,19 +975,30 @@ impl EditorApp {
         };
         self.conn = Some(result.conn);
         self.file_result = None;
+        let backup_made = result.backup.is_some();
         if result.backup.is_some() {
             self.last_backup = result.backup;
         }
+        let removed = if backup_made && result.outcome.is_ok() {
+            self.prune_old_backups()
+        } else {
+            0
+        };
         match result.outcome {
             Err(error) => self.set_error(error),
             Ok(result) => {
                 if let Some(n) = result.count {
                     self.tail_count = n;
                 }
+                let status = if removed > 0 {
+                    format!("{} Removed {removed} old backup(s).", result.status)
+                } else {
+                    result.status
+                };
                 if let Some(id) = result.open {
                     self.search.clear();
                     self.open_session(&id, ctx);
-                    self.set_status(result.status);
+                    self.set_status(status);
                     self.reload_sessions();
                 } else {
                     if result.reload {
@@ -856,7 +1009,7 @@ impl EditorApp {
                         self.close_selection();
                         self.session_selection.clear();
                     }
-                    self.set_status(result.status);
+                    self.set_status(status);
                 }
             }
         }
@@ -973,6 +1126,10 @@ impl EditorApp {
     }
 
     pub fn start_save(&mut self, now_ms: i64, ctx: egui::Context) {
+        if self.selected_busy() {
+            self.set_error("This session is working. Wait for the turn to finish before saving.");
+            return;
+        }
         if self.draft_conflict {
             self.set_error("The original changed. Copy your draft and reopen the latest text.");
             return;
@@ -1575,6 +1732,166 @@ mod tests {
         app.toggle_session_selection("s3", &ctx);
         assert!(app.session_selection.is_empty());
         assert!(app.selected_session.is_none());
+    }
+
+    #[test]
+    fn delete_message_backs_up_and_removes_only_the_target() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.select_session("s1");
+        assert!(app.run_file(FileTask::DeleteMessage("a1".into())), "{}", app.status);
+        assert!(!app.status_is_error, "{}", app.status);
+        assert!(app.status.contains("Deleted message"), "{}", app.status);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, "u1");
+        let backup = Connection::open(app.last_backup.as_ref().unwrap()).unwrap();
+        assert_eq!(load_messages(&backup, "s1").unwrap().len(), 2);
+        let conn = Connection::open(&f.path).unwrap();
+        assert_eq!(load_messages(&conn, "s1").unwrap().len(), 1);
+        let parts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_part WHERE message_id='a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parts, 0);
+        assert!(!app.run_file(FileTask::DeleteMessage("missing".into())));
+        assert!(app.status_is_error);
+    }
+
+    #[test]
+    fn busy_session_blocks_save_delete_cut_rename_and_message_delete() {
+        let f = fixture();
+        f.conn
+            .execute(
+                "UPDATE session_v2 SET time_busy=200, time_idle=100 WHERE id='s1'",
+                [],
+            )
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.select_session("s1");
+        assert!(app.selected_busy());
+        app.begin_edit(
+            TextTarget::UserMessage {
+                message_id: "u1".into(),
+            },
+            "eski".into(),
+            "User".into(),
+        );
+        app.editing.as_mut().unwrap().buffer = "yeni".into();
+        let ctx = egui::Context::default();
+        app.start_save(123, ctx.clone());
+        assert!(app.pending_save.is_none());
+        assert!(app.status.contains("working"));
+        assert!(!app.start_file(FileTask::Delete(vec!["s1".into()]), &ctx));
+        assert!(!app.start_file(FileTask::DeleteMessage("u1".into()), &ctx));
+        assert!(!app.start_file(FileTask::Cut(f.path.with_extension("json"), 0), &ctx));
+        app.title_buffer = "Renamed".into();
+        assert!(!app.rename_selected());
+        assert_eq!(
+            app.sessions.iter().find(|s| s.id == "s1").unwrap().title,
+            "Deneme"
+        );
+
+        app.conn
+            .as_ref()
+            .unwrap()
+            .execute("UPDATE session_v2 SET time_idle=300 WHERE id='s1'", [])
+            .unwrap();
+        app.reload_sessions();
+        assert!(!app.selected_busy());
+        assert!(app.rename_selected(), "{}", app.status);
+        assert_eq!(
+            app.sessions.iter().find(|s| s.id == "s1").unwrap().title,
+            "Renamed"
+        );
+        let conn = Connection::open(&f.path).unwrap();
+        let title: String = conn
+            .query_row("SELECT title FROM session_v2 WHERE id='s1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Renamed");
+    }
+
+    #[test]
+    fn backup_retention_prunes_old_backups_after_new_backup() {
+        let f = fixture();
+        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        for i in 0..3 {
+            let path = f
+                .path
+                .with_file_name(format!("opencode.db.bak-2026010{}-100000", i + 1));
+            std::fs::write(&path, "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(i * 10))
+                .unwrap();
+        }
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.backup_keep = 2;
+        let ctx = egui::Context::default();
+        assert!(app.start_file(FileTask::Backup, &ctx));
+        assert!(app.wait_file());
+        assert!(app.status.contains("Removed 2 old backup"), "{}", app.status);
+        let backups = crate::db::list_backups(&f.path).unwrap();
+        assert_eq!(backups.len(), 2);
+        let new_name = app
+            .last_backup
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(backups.iter().any(|b| b.name == new_name));
+        assert!(!f.path.with_file_name("opencode.db.bak-20260101-100000").exists());
+    }
+
+    #[test]
+    fn session_links_find_parent_and_children() {
+        let f = fixture();
+        add_session(&f.conn, "s2", "p1", "Child A", "C:/x", 20);
+        add_session(&f.conn, "s3", "p1", "Child B", "C:/x", 30);
+        f.conn
+            .execute_batch("UPDATE session_v2 SET parent_id='s1' WHERE id IN ('s2','s3')")
+            .unwrap();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        let (parent, children) = app.session_links();
+        assert!(parent.is_none());
+        let mut ids: Vec<_> = children.iter().map(|(id, _)| id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["s2", "s3"]);
+        app.select_session("s2");
+        let (parent, children) = app.session_links();
+        assert_eq!(parent.as_ref().map(|(id, _)| id.as_str()), Some("s1"));
+        assert_eq!(parent.as_ref().map(|(_, title)| title.as_str()), Some("Deneme"));
+        assert!(children.is_empty());
+    }
+
+    #[test]
+    fn details_modal_renders_in_app() {
+        let f = fixture();
+        let mut app = EditorApp::new(f.conn, f.path);
+        app.select_session("s1");
+        app.title_buffer = "Deneme".into();
+        app.show_details = true;
+        let ctx = egui::Context::default();
+        crate::ui::set_theme(&ctx, true);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::draw(&mut app, ui),
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Session details")));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Directory")));
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub enum FileTask {
     Import(PathBuf, bool),
     Cut(PathBuf, usize),
     Delete(Vec<String>),
+    DeleteMessage(String),
 }
 
 pub struct Outcome {
@@ -102,6 +103,7 @@ impl FileTask {
             Self::Import(..) => "Checking file, backing up and importing…",
             Self::Cut(..) => "Backing up and verifying export before deletion…",
             Self::Delete(_) => "Backing up and deleting sessions…",
+            Self::DeleteMessage(_) => "Backing up and deleting message…",
         }
     }
 
@@ -206,6 +208,19 @@ impl FileTask {
                     .map_err(|e| format!("Could not delete session: {}", friendly_error(&e)))?;
                 reload = true;
                 format!("Deleted {n} session{}.", if n == 1 { "" } else { "s" })
+            }
+            Self::DeleteMessage(message_id) => {
+                let id = id()?;
+                *last_backup = Some(backup(conn, db_path)?);
+                db::delete_message(
+                    conn,
+                    id,
+                    &message_id,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .map_err(|e| format!("Could not delete message: {}", friendly_error(&e)))?;
+                open = Some(id.into());
+                "Deleted message.".into()
             }
         };
         Ok(Outcome {

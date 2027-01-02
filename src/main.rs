@@ -7,6 +7,7 @@ mod db;
 mod files;
 mod library;
 mod model;
+mod process;
 mod sync;
 #[cfg(test)]
 mod test_support;
@@ -57,6 +58,8 @@ fn main() -> eframe::Result {
             ),
         }
     };
+
+    app.backup_keep = theme::load_backup_keep();
 
     let icon = std::sync::Arc::new(
         eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))

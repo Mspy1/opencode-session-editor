@@ -6,13 +6,13 @@
 
 <p align="center">
   <a href="https://github.com/Mspy1/opencode-session-editor/releases/latest"><img src="https://img.shields.io/github/v/release/Mspy1/opencode-session-editor?style=for-the-badge&label=release&color=5b6ee1" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/tests-128%20passing-2ea043?style=for-the-badge" alt="128 tests passing">
+  <img src="https://img.shields.io/badge/tests-136%20passing-2ea043?style=for-the-badge" alt="136 tests passing">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/local--only-your%20data%20stays%20yours-0f9d58?style=for-the-badge" alt="Local-only">
 </p>
 
 <p align="center">
-  <a href="https://github.com/Mspy1/opencode-session-editor/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-v2.3.1-5b6ee1?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
+  <a href="https://github.com/Mspy1/opencode-session-editor/releases/latest"><img src="https://img.shields.io/badge/Download%20for%20Windows-v2.4.0-5b6ee1?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
   <a href="#how-it-works"><img src="https://img.shields.io/badge/How%20it%20works-1f2937?style=for-the-badge" alt="How it works"></a>
   <a href="#tests--quality"><img src="https://img.shields.io/badge/Tests%20%26%20quality-1f2937?style=for-the-badge" alt="Tests and quality"></a>
 </p>
@@ -36,8 +36,12 @@
 
 - **AI rewriting through OpenCode** — choose a model and variant, select one or more texts, write an instruction, review the diff and apply atomically.
 - **Live sync** — new, changed and deleted sessions appear while OpenCode is still open.
+- **Busy protection** — a session that is mid-turn shows **Working** and blocks saves, deletes and renames until the turn finishes.
+- **Session details & subagents** — inspect metadata, cost and tokens, rename the session, and jump between parent and subagent sessions.
 - **Bulk session cleanup** — **Ctrl+click** sessions to select several and delete them together with one backup.
-- **Backup manager** — see every backup, its size and total disk usage; hover a row to delete it.
+- **Message delete** — remove a single message and its parts with a backup first.
+- **Backup manager + retention** — see every backup, its size and total disk usage; delete one or keep only the last N automatically.
+- **Restart OpenCode** — relaunch OpenCode from the Transfer menu after confirming.
 - **Transfer tools** — JSON import/export, Markdown transcripts, append-to-end and export-and-delete.
 - **Themed in-app dialogs** — confirmations match the app, not a generic Windows message box.
 
@@ -74,7 +78,7 @@
 
 ## Get started in 30 seconds
 
-1. **[Download the latest release](https://github.com/Mspy1/opencode-session-editor/releases/latest)** — grab `opencode-editor-portable-2.3.1.zip`.
+1. **[Download the latest release](https://github.com/Mspy1/opencode-session-editor/releases/latest)** — grab `opencode-editor-portable-2.4.0.zip`.
 2. Extract it anywhere. There is no installer.
 3. Run `opencode-editor.exe`.
 
@@ -114,8 +118,9 @@ $env:OPENCODE_DB = "C:\path\to\opencode.db"
 1. **Browse** — pick a session on the left, or press **Ctrl+K** to search across every session. **Ctrl+F** filters the current session's messages.
 2. **Edit** — click **Edit** under a message, change the text in the right panel and press **Save** (or **Ctrl+S**). Press **Cancel** to discard.
 3. **Rewrite with AI** — click **Edit with OpenCode**, choose a model and variant, mark the texts you want, write an instruction and review the result in **Show Changes** before applying.
-4. **Clean up** — hover a message and choose **Export and delete from here** to archive a tail before removing it. Select sessions and press **Delete** (**Ctrl+click** for multiple) to remove them with one backup.
-5. **Manage storage** — open the **Backups** tab to see every backup and its size. Hover a backup row to reveal **Delete**.
+4. **Inspect and rename** — click **Details** to see session metadata, cost, tokens and status. Rename the title there; use the Parent/Subagents links to move between related sessions.
+5. **Clean up** — hover a message for **Delete** or **Export and delete from here**. Select sessions and press **Delete** (**Ctrl+click** for multiple) to remove them with one backup. Busy sessions are protected until their turn ends.
+6. **Manage storage** — open the **Backups** tab to see every backup and its size. Hover a backup row to reveal **Delete**, or set **Keep last** to prune older backups automatically. **Transfer → Restart OpenCode** relaunches OpenCode after confirmation.
 6. **Move sessions around** — use **Transfer** for whole-session JSON import/export, Markdown transcripts, recent-message export, append-to-end and manual backups.
 
 ### Keyboard shortcuts
@@ -143,15 +148,15 @@ $env:OPENCODE_DB = "C:\path\to\opencode.db"
 ## Tests & quality
 
 <p>
-  <img src="https://img.shields.io/badge/automated%20tests-128%20passing-2ea043?style=flat-square" alt="128 automated tests passing">
-  <img src="https://img.shields.io/badge/optional%20live%20tests-4%20ignored-6b7280?style=flat-square" alt="4 optional live tests">
+  <img src="https://img.shields.io/badge/automated%20tests-136%20passing-2ea043?style=flat-square" alt="136 automated tests passing">
+  <img src="https://img.shields.io/badge/optional%20live%20tests-5%20ignored-6b7280?style=flat-square" alt="5 optional live tests">
 </p>
 
 ```powershell
 cargo test
 ```
 
-The suite covers SQLite edits and rollbacks, live sync, conflict handling, undo history, search, keyboard navigation, JSON/Markdown transfer, session deletion, backup listing/deletion, backup verification, UI interactions, AI validation and retry behavior. Four additional live-model tests are opt-in (`#[ignore]`) because they need a running OpenCode service and can consume provider quota.
+The suite covers SQLite edits and rollbacks, live sync, conflict handling, busy-session guards, session details and renaming, subagent links, undo history, search, keyboard navigation, JSON/Markdown transfer, session and message deletion, backup listing/deletion/retention, backup verification, UI interactions, OpenCode restart scripting, AI validation and retry behavior. Four live-model tests plus one live restart-target check are opt-in (`#[ignore]`).
 
 Performance checks for the synthetic database and UI layout are available too:
 

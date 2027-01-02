@@ -3,7 +3,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
 
@@ -12,6 +12,7 @@ pub struct BackupFile {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    pub modified: SystemTime,
 }
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
@@ -25,18 +26,75 @@ pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
 
 pub fn list_sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), time_updated \
+        "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), time_updated, time_created, \
+         COALESCE(parent_id, ''), COALESCE(time_busy, 0), COALESCE(time_idle, 0), \
+         COALESCE(agent, ''), COALESCE(model, ''), COALESCE(cost, 0), \
+         COALESCE(tokens_input, 0), COALESCE(tokens_output, 0), COALESCE(tokens_reasoning, 0) \
          FROM session_v2 ORDER BY time_updated DESC, id DESC",
     )?;
     let rows = stmt.query_map([], |row| {
+        let busy_at: i64 = row.get(6)?;
+        let idle_at: i64 = row.get(7)?;
+        let parent_id: String = row.get(5)?;
         Ok(SessionSummary {
             id: row.get(0)?,
             title: row.get(1)?,
             directory: row.get(2)?,
             updated_ms: row.get(3)?,
+            created_ms: row.get(4)?,
+            parent_id: (!parent_id.is_empty()).then_some(parent_id),
+            busy: busy_at > 0 && busy_at > idle_at,
+            agent: row.get(8)?,
+            model: row.get(9)?,
+            cost: row.get(10)?,
+            tokens_input: row.get(11)?,
+            tokens_output: row.get(12)?,
+            tokens_reasoning: row.get(13)?,
         })
     })?;
     rows.collect()
+}
+
+pub fn rename_session(
+    conn: &Connection,
+    id: &str,
+    title: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE session_v2 SET title=?1, time_updated=MAX(time_updated,?2) WHERE id=?3",
+        params![title, now_ms, id],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+pub fn delete_message(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM session_part WHERE session_id=?1 AND message_id=?2",
+        params![session_id, message_id],
+    )?;
+    let changed = tx.execute(
+        "DELETE FROM session_message WHERE session_id=?1 AND id=?2",
+        params![session_id, message_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.execute(
+        "UPDATE session_v2 SET time_updated=MAX(time_updated,?1) WHERE id=?2",
+        params![now_ms, session_id],
+    )?;
+    tx.commit()
 }
 
 pub fn delete_sessions(conn: &Connection, ids: &[String]) -> rusqlite::Result<usize> {
@@ -78,11 +136,29 @@ pub fn list_backups(db_path: &Path) -> std::io::Result<Vec<BackupFile>> {
                 path: entry.path(),
                 name,
                 size: meta.len(),
+                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             });
         }
     }
-    backups.sort_by(|a, b| b.name.cmp(&a.name));
+    backups.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.name.cmp(&a.name))
+    });
     Ok(backups)
+}
+
+pub fn prune_backups(db_path: &Path, keep: usize) -> std::io::Result<usize> {
+    if keep == 0 {
+        return Ok(0);
+    }
+    let backups = list_backups(db_path)?;
+    let mut removed = 0;
+    for backup in backups.into_iter().skip(keep) {
+        delete_backup(db_path, &backup.path)?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 pub fn delete_backup(db_path: &Path, path: &Path) -> std::io::Result<()> {
@@ -643,8 +719,17 @@ mod tests {
             id TEXT PRIMARY KEY,
             title TEXT,
             directory TEXT,
+            parent_id TEXT,
+            agent TEXT,
+            model TEXT,
+            cost REAL DEFAULT 0,
+            tokens_input INTEGER DEFAULT 0,
+            tokens_output INTEGER DEFAULT 0,
+            tokens_reasoning INTEGER DEFAULT 0,
             time_updated INTEGER NOT NULL,
-            time_created INTEGER NOT NULL DEFAULT 0
+            time_created INTEGER NOT NULL DEFAULT 0,
+            time_busy INTEGER,
+            time_idle INTEGER
         );
         CREATE TABLE session_message (
             id TEXT PRIMARY KEY,
@@ -692,6 +777,24 @@ mod tests {
             params![id, title, directory, updated],
         )
         .unwrap();
+    }
+
+    fn summary(id: &str, title: &str, directory: &str, updated_ms: i64) -> SessionSummary {
+        SessionSummary {
+            id: id.into(),
+            title: title.into(),
+            directory: directory.into(),
+            updated_ms,
+            created_ms: 0,
+            parent_id: None,
+            busy: false,
+            agent: String::new(),
+            model: String::new(),
+            cost: 0.0,
+            tokens_input: 0,
+            tokens_output: 0,
+            tokens_reasoning: 0,
+        }
     }
 
     fn add_message(conn: &Connection, id: &str, session: &str, mtype: &str, seq: i64, data: &str) {
@@ -815,6 +918,19 @@ mod tests {
         std::fs::write(&new, "12345").unwrap();
         std::fs::write(&unrelated, "x").unwrap();
         std::fs::write(&note, "x").unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(base + Duration::from_secs(10))
+            .unwrap();
 
         let backups = list_backups(&db).unwrap();
         assert_eq!(
@@ -832,6 +948,86 @@ mod tests {
         assert!(delete_backup(&db, &unrelated).is_err());
         assert!(delete_backup(&db, &note).is_err());
         assert!(db.exists() && unrelated.exists() && note.exists());
+    }
+
+    #[test]
+    fn prune_backups_keeps_the_newest_files() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        std::fs::write(&db, "active").unwrap();
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        for i in 0..3 {
+            let path = dir.path().join(format!("opencode.db.bak-2026010{}-100000", i + 1));
+            std::fs::write(&path, "x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(i * 10))
+                .unwrap();
+        }
+        assert_eq!(prune_backups(&db, 0).unwrap(), 0);
+        assert_eq!(list_backups(&db).unwrap().len(), 3);
+        assert_eq!(prune_backups(&db, 2).unwrap(), 1);
+        let names: Vec<_> = list_backups(&db)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "opencode.db.bak-20260103-100000",
+                "opencode.db.bak-20260102-100000"
+            ]
+        );
+    }
+
+    #[test]
+    fn session_metadata_busy_parent_rename_and_message_delete() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Old", "C:/a", 100);
+        add_session(&f.conn, "s2", "Child", "C:/b", 200);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"hi"}"#);
+        add_message(&f.conn, "a1", "s1", "assistant", 2, "{}");
+        add_part(&f.conn, "a1", "s1", 0, "text", r#"{"text":"reply"}"#);
+        f.conn
+            .execute(
+                "UPDATE session_v2 SET parent_id='s1', agent='build', model='{\"id\":\"m1\"}', \
+                 cost=0.25, tokens_input=10, tokens_output=20, tokens_reasoning=5, \
+                 time_busy=200, time_idle=100 WHERE id='s2'",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "UPDATE session_v2 SET time_busy=100, time_idle=200 WHERE id='s1'",
+                [],
+            )
+            .unwrap();
+
+        let sessions = list_sessions(&f.conn).unwrap();
+        let s2 = sessions.iter().find(|s| s.id == "s2").unwrap();
+        assert!(s2.busy);
+        assert_eq!(s2.parent_id.as_deref(), Some("s1"));
+        assert_eq!(s2.agent, "build");
+        assert_eq!(s2.model, "{\"id\":\"m1\"}");
+        assert_eq!(s2.cost, 0.25);
+        assert_eq!(s2.tokens_output, 20);
+        assert!(!sessions.iter().find(|s| s.id == "s1").unwrap().busy);
+
+        rename_session(&f.conn, "s1", "Renamed", 500).unwrap();
+        assert_eq!(list_sessions(&f.conn).unwrap().iter().find(|s| s.id == "s1").unwrap().title, "Renamed");
+        assert!(rename_session(&f.conn, "missing", "x", 1).is_err());
+
+        delete_message(&f.conn, "s1", "a1", 600).unwrap();
+        assert_eq!(load_messages(&f.conn, "s1").unwrap().len(), 1);
+        let parts: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM session_part WHERE message_id='a1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parts, 0);
+        assert!(delete_message(&f.conn, "s1", "missing", 1).is_err());
     }
 
     #[test]
@@ -853,24 +1049,9 @@ mod tests {
     #[test]
     fn filter_sessions_matches_title_or_directory_ignoring_case() {
         let sessions = vec![
-            SessionSummary {
-                id: "a".into(),
-                title: "Alpha Proje".into(),
-                directory: "C:/work".into(),
-                updated_ms: 3,
-            },
-            SessionSummary {
-                id: "b".into(),
-                title: "Beta".into(),
-                directory: "C:/Projects/ALPHA".into(),
-                updated_ms: 2,
-            },
-            SessionSummary {
-                id: "c".into(),
-                title: "Gamma".into(),
-                directory: "D:/other".into(),
-                updated_ms: 1,
-            },
+            summary("a", "Alpha Proje", "C:/work", 3),
+            summary("b", "Beta", "C:/Projects/ALPHA", 2),
+            summary("c", "Gamma", "D:/other", 1),
         ];
 
         let ids = |q: &str| -> Vec<String> {
@@ -889,18 +1070,8 @@ mod tests {
     #[test]
     fn filter_sessions_handles_turkish_dotted_and_dotless_i() {
         let sessions = vec![
-            SessionSummary {
-                id: "d".into(),
-                title: "İki Proje".into(),
-                directory: "C:/x".into(),
-                updated_ms: 2,
-            },
-            SessionSummary {
-                id: "e".into(),
-                title: "Işık".into(),
-                directory: "D:/y".into(),
-                updated_ms: 1,
-            },
+            summary("d", "İki Proje", "C:/x", 2),
+            summary("e", "Işık", "D:/y", 1),
         ];
         let ids = |q: &str| -> Vec<String> {
             filter_sessions(&sessions, q)

@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub enum Confirm {
     DeleteSessions(Vec<String>),
     DeleteBackup(PathBuf),
+    DeleteAllBackups,
     CutTail(usize),
     DeleteMessage(String),
     RestartOpenCode,

@@ -1575,7 +1575,16 @@ fn generate_with_fallback(
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn run_edit(req: &GenerateRequest, cancel: Arc<AtomicBool>) -> Result<Vec<EditChange>, String> {
+    run_edit_with_db(req, cancel, None)
+}
+
+fn run_edit_with_db(
+    req: &GenerateRequest,
+    cancel: Arc<AtomicBool>,
+    db_path: Option<&Path>,
+) -> Result<Vec<EditChange>, String> {
     if req.targets.is_empty() {
         return Err("No text selected for editing.".to_string());
     }
@@ -1583,18 +1592,128 @@ pub fn run_edit(req: &GenerateRequest, cancel: Arc<AtomicBool>) -> Result<Vec<Ed
         return Err("The editing instruction is empty.".to_string());
     }
     let _ = escaped_target_data(req)?;
+    cleanup_legacy_workspace(db_path);
     let service = discover_service()?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled.".to_string());
     }
     let work_dir = tempfile::Builder::new()
-        .prefix(AI_WORKSPACE_NAME)
+        .prefix("s-")
         .tempdir()
         .map_err(|_| "Could not create the temporary agent folder.".to_string())?;
     let directory = work_dir.path().to_string_lossy().replace('\\', "/");
     generate_with_fallback(req, &cancel, |req, mode| {
-        fresh_session(&service, &directory, req, &cancel, mode)
+        fresh_session(&service, &directory, req, &cancel, mode, db_path)
     })
+}
+
+pub fn cleanup_legacy_workspace(db_path: Option<&Path>) {
+    for name in [AI_WORKSPACE_NAME, "opencode-editor-ai"] {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Some(db_path) = db_path {
+            purge_helper_session(db_path, "", &dir.to_string_lossy());
+        }
+    }
+}
+
+fn purge_helper_session(db_path: &Path, id: &str, directory: &str) {
+    let Ok(conn) = crate::db::open_db(db_path) else {
+        return;
+    };
+    let norm = |p: &str| {
+        p.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let target = norm(directory);
+    let session_left = || -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1) \
+             OR EXISTS(SELECT 1 FROM session_message WHERE session_id=?1) \
+             OR EXISTS(SELECT 1 FROM session_part WHERE session_id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    };
+    let project_left = || -> bool {
+        let Ok(mut stmt) = conn.prepare("SELECT worktree FROM project") else {
+            return false;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return false;
+        };
+        rows.filter_map(|r| r.ok()).any(|w| norm(&w) == target)
+    };
+    if !session_left() && !project_left() {
+        return;
+    }
+    let stamps = crate::db::capture_stamps(db_path);
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let tables: Vec<String> = tx
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let has_col = |table: &str, col: &str| -> bool {
+            tx.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM pragma_table_info('{}') WHERE name=?1",
+                    table.replace('\'', "''")
+                ),
+                [col],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                > 0
+        };
+        for table in &tables {
+            let quoted = table.replace('"', "\"\"");
+            for col in ["session_id", "aggregate_id", "child_session_id"] {
+                if has_col(table, col) {
+                    let _ = tx.execute(
+                        &format!("DELETE FROM \"{quoted}\" WHERE \"{col}\"=?1"),
+                        [id],
+                    );
+                }
+            }
+        }
+        let _ = tx.execute("DELETE FROM session_v2 WHERE id=?1", [id]);
+        let projects: Vec<(String, String)> = tx
+            .prepare("SELECT id, worktree FROM project")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (pid, worktree) in projects {
+            if norm(&worktree) != target {
+                continue;
+            }
+            let remaining: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM session_v2 WHERE project_id=?1",
+                    [&pid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            if remaining > 0 {
+                continue;
+            }
+            for table in &tables {
+                if has_col(table, "project_id") {
+                    let quoted = table.replace('"', "\"\"");
+                    let _ = tx.execute(
+                        &format!("DELETE FROM \"{quoted}\" WHERE \"project_id\"=?1"),
+                        [&pid],
+                    );
+                }
+            }
+            let _ = tx.execute("DELETE FROM project WHERE id=?1", [&pid]);
+        }
+        tx.commit()
+    })();
+    if result.is_ok() {
+        crate::db::finish_write(&conn, &stamps);
+    }
 }
 
 fn model_ref(model: &ModelChoice) -> Value {
@@ -1615,6 +1734,7 @@ fn fresh_session(
     req: &GenerateRequest,
     cancel: &Arc<AtomicBool>,
     mode: GenerationMode,
+    db_path: Option<&Path>,
 ) -> Result<Vec<EditChange>, String> {
     let created = request_any(
         service,
@@ -1639,6 +1759,9 @@ fn fresh_session(
         None,
         API_TIMEOUT,
     );
+    if let Some(db_path) = db_path {
+        purge_helper_session(db_path, &session_id, directory);
+    }
     result
 }
 
@@ -2378,8 +2501,9 @@ impl AiWorkspace {
                 }
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
+                let db_path = db_path.to_path_buf();
                 std::thread::spawn(move || {
-                    let result = run_edit(&request, cancel);
+                    let result = run_edit_with_db(&request, cancel, Some(&db_path));
                     let _ = tx.send(AiEvent::Generated { job_id, result });
                     ctx.request_repaint();
                 });
@@ -3208,6 +3332,67 @@ mod tests {
     }
 
     #[test]
+    fn helper_purge_removes_session_and_auxiliary_rows_dynamically() {
+        let f = seeded_db();
+        crate::test_support::add_project(&f.conn, "p_helper", "C:/Temp/s-test");
+        crate::test_support::add_session(
+            &f.conn,
+            "ses_helper",
+            "p_helper",
+            "Conversation",
+            "C:/Temp/s-test",
+            0,
+        );
+        f.conn
+            .execute_batch(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) \
+                 VALUES ('h1', 'ses_helper', 'user', 1, 0, 0, '{}'); \
+                 INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, time_updated, data) \
+                 VALUES ('h1', 'ses_helper', 0, 'text', 0, 0, '{}'); \
+                 CREATE TABLE session_inbox (id TEXT, session_id TEXT, payload TEXT); \
+                 INSERT INTO session_inbox VALUES ('i1', 'ses_helper', 'secret'); \
+                 CREATE TABLE job (id TEXT, session_id TEXT, child_session_id TEXT); \
+                 INSERT INTO job VALUES ('j1', 'ses_helper', NULL), ('j2', NULL, 'ses_helper'); \
+                 CREATE TABLE event (id TEXT, aggregate_id TEXT); \
+                 INSERT INTO event VALUES ('e1', 'ses_helper'); \
+                 CREATE TABLE worktree (project_id TEXT, directory TEXT); \
+                 INSERT INTO worktree VALUES ('p_helper', 'C:/Temp/s-test'); \
+                 CREATE TABLE project_directory (project_id TEXT, directory TEXT); \
+                 INSERT INTO project_directory VALUES ('p_helper', 'C:/Temp/s-test');",
+            )
+            .unwrap();
+        purge_helper_session(&f.path, "ses_helper", "C:\\Temp\\s-test\\");
+        for (table, col, value) in [
+            ("session_v2", "id", "ses_helper"),
+            ("session_message", "session_id", "ses_helper"),
+            ("session_part", "session_id", "ses_helper"),
+            ("session_inbox", "session_id", "ses_helper"),
+            ("job", "session_id", "ses_helper"),
+            ("job", "child_session_id", "ses_helper"),
+            ("event", "aggregate_id", "ses_helper"),
+            ("project", "id", "p_helper"),
+            ("worktree", "project_id", "p_helper"),
+            ("project_directory", "project_id", "p_helper"),
+        ] {
+            let count: i64 = f
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {col}=?1"),
+                    [value],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "{table}.{col}");
+        }
+        assert_eq!(crate::db::load_messages(&f.conn, "s1").unwrap().len(), 2);
+        let p1: i64 = f
+            .conn
+            .query_row("SELECT COUNT(*) FROM project WHERE id='p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1, 1);
+    }
+
+    #[test]
     fn provider_failure_is_reported_as_a_friendly_error() {
         let exhausted = json!({"data":[
             {"type":"idle","outcome":"failed","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider."}},
@@ -3475,7 +3660,7 @@ mod tests {
             if mode == GenerationMode::Normal {
                 return Err(OUTPUT_LIMIT.into());
             }
-            fresh_session(&service, &directory, part, &cancel, mode)
+            fresh_session(&service, &directory, part, &cancel, mode, None)
         })
         .unwrap();
         assert_eq!(changes.len(), 2);

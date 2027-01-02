@@ -44,6 +44,7 @@ fn default_db_path() -> PathBuf {
 
 fn main() -> eframe::Result {
     let db_path = default_db_path();
+    ai::cleanup_legacy_workspace(Some(&db_path));
     let mut app = if !db_path.is_file() {
         EditorApp::with_error(
             db_path.clone(),

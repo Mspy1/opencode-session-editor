@@ -230,6 +230,16 @@ pub fn prune_backups(db_path: &Path, keep: usize) -> std::io::Result<usize> {
     Ok(removed)
 }
 
+pub fn delete_all_backups(db_path: &Path) -> std::io::Result<usize> {
+    let backups = list_backups(db_path)?;
+    let mut removed = 0;
+    for backup in backups {
+        delete_backup(db_path, &backup.path)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 pub fn delete_backup(db_path: &Path, path: &Path) -> std::io::Result<()> {
     let valid = path.parent() == db_path.parent()
         && path
@@ -983,7 +993,19 @@ pub(crate) fn capture_stamps(db_path: &Path) -> Vec<(PathBuf, SystemTime)> {
 }
 
 pub(crate) fn finish_write(conn: &Connection, stamps: &[(PathBuf, SystemTime)]) {
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    for _ in 0..3 {
+        let result: rusqlite::Result<(i64, i64, i64)> = conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        if matches!(result, Ok((0, log, _)) if log <= 0) {
+            break;
+        }
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for (path, modified) in stamps {
         if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
             let _ = file.set_modified(*modified);
@@ -1249,6 +1271,49 @@ mod tests {
         assert!(delete_backup(&db, &unrelated).is_err());
         assert!(delete_backup(&db, &note).is_err());
         assert!(db.exists() && unrelated.exists() && note.exists());
+    }
+
+    #[test]
+    fn delete_all_backups_removes_only_matching_files() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        std::fs::write(&db, "active").unwrap();
+        let old = dir.path().join("opencode.db.bak-20260101-100000");
+        let new = dir.path().join("opencode.db.bak-20260102-100000-1");
+        let unrelated = dir.path().join("other.db.bak-20260102-100000");
+        let note = dir.path().join("notes.txt");
+        for path in [&old, &new, &unrelated, &note] {
+            std::fs::write(path, "x").unwrap();
+        }
+        assert_eq!(delete_all_backups(&db).unwrap(), 2);
+        assert!(!old.exists() && !new.exists());
+        assert!(db.exists() && unrelated.exists() && note.exists());
+        assert_eq!(delete_all_backups(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn checkpoint_waits_for_reader_then_truncates_wal() {
+        let f = fixture();
+        f.conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        add_message(&f.conn, "u1", "s1", "user", 1, r#"{"text":"eski"}"#);
+        let reader = Connection::open(&f.path).unwrap();
+        reader.execute_batch("BEGIN; SELECT COUNT(*) FROM session_message;").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            reader.execute_batch("ROLLBACK;").unwrap();
+        });
+        let started = std::time::Instant::now();
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+        update_text(&f.conn, &target, "yeni", 1).unwrap();
+        release.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        let wal_len = std::fs::metadata(sidecar(&f.path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0);
     }
 
     #[test]

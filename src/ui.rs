@@ -118,6 +118,12 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
                 "Delete",
             )
         }
+        Confirm::DeleteAllBackups => (
+            "Delete all backups".to_string(),
+            "Delete all database backups for this session?\n\nThis cannot be undone."
+                .to_string(),
+            "Delete all",
+        ),
         Confirm::CutTail(index) => {
             let count = app.tail_size(*index);
             let backup_note = if app.backup_enabled {
@@ -193,6 +199,13 @@ fn confirm_action(app: &mut EditorApp, ctx: &egui::Context) {
                 Err(error) => app.set_error(format!("Could not delete backup: {error}")),
             }
         }
+        Confirm::DeleteAllBackups => match crate::db::delete_all_backups(&app.db_path) {
+            Ok(n) => {
+                app.last_backup = None;
+                app.set_status(format!("Deleted {n} backup(s)."));
+            }
+            Err(error) => app.set_error(format!("Could not delete backups: {error}")),
+        },
         Confirm::CutTail(index) => {
             let count = app.tail_size(index);
             if let Some(path) = rfd::FileDialog::new()
@@ -533,6 +546,7 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut clicked_session: Option<String> = None;
     let mut toggled_session: Option<String> = None;
     let mut delete_backup: Option<std::path::PathBuf> = None;
+    let mut delete_all_backups = false;
     let inspecting = app.ai.visible || app.editing.is_some();
     if !inspecting || width >= 1100. {
         egui::Panel::left("sessions")
@@ -657,6 +671,11 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                         ui.label(RichText::new("0 = all").size(11.).color(p.text_muted));
                     });
+                    if !backups.is_empty()
+                        && secondary_button(ui, "Delete all backups", !app.file_busy())
+                    {
+                        delete_all_backups = true;
+                    }
                     if backups.is_empty() {
                         ui.add_space(8.);
                         ui.weak("No backups found.");
@@ -835,6 +854,9 @@ pub(crate) fn draw(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if let Some(path) = delete_backup {
         app.confirm = Some(Confirm::DeleteBackup(path));
+    }
+    if delete_all_backups {
+        app.confirm = Some(Confirm::DeleteAllBackups);
     }
     if delete_clicked && !app.session_selection.is_empty() {
         app.confirm = Some(Confirm::DeleteSessions(app.session_selection.clone()));

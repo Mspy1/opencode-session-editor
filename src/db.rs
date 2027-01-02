@@ -88,6 +88,7 @@ pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     }
     let _ = std::fs::remove_file(undo_log_path(path));
     let conn = Connection::open(path)?;
+    let _ = conn.execute_batch("PRAGMA secure_delete=ON;");
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
     Ok(conn)
 }
@@ -618,6 +619,7 @@ fn update_text_impl(
         .map(Path::to_path_buf)
         .or_else(|| conn.path().map(PathBuf::from));
     let stamps = db_path.as_deref().map(capture_stamps);
+    let _ = conn.execute_batch("PRAGMA secure_delete=ON;");
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let pending = update_text_in_tx(&tx, target, new_text, now_ms, expected)?;
     tx.commit()?;
@@ -2112,6 +2114,40 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(wal_len, 0, "WAL should be checkpointed empty");
         assert_eq!(message_data(&f.conn, "u1")["text"], "yeni");
+    }
+
+    #[test]
+    fn secure_delete_scrubs_old_text_from_database_file() {
+        let f = fixture();
+        add_session(&f.conn, "s1", "Test", "C:/x", 1);
+        let marker = "OLD_SECRET_MARKER_9f3a7c1e";
+        let long = format!("{marker}{}", "0123456789abcdef".repeat(700));
+        add_message(
+            &f.conn,
+            "u1",
+            "s1",
+            "user",
+            1,
+            &format!(r#"{{"text":"{long}"}}"#),
+        );
+        let target = TextTarget::UserMessage {
+            message_id: "u1".into(),
+        };
+
+        update_text(&f.conn, &target, "x", 1).unwrap();
+
+        assert_eq!(message_data(&f.conn, "u1")["text"], "x");
+        let flag: i64 = f
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(flag, 1);
+        let bytes = std::fs::read(&f.path).unwrap();
+        let needle = marker.as_bytes();
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "old text remained in database file"
+        );
     }
 
     #[test]

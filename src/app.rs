@@ -1944,6 +1944,28 @@ mod tests {
     }
 
     #[test]
+    fn disabled_backups_skip_import_and_cut_snapshots() {
+        let f = fixture();
+        let export = f.dir.path().join("export.json");
+        let cut = f.dir.path().join("cut.json");
+        let mut app = EditorApp::new(f.conn, f.path.clone());
+        app.backup_enabled = false;
+        app.select_session("s1");
+        assert!(app.export_selected_to(&export));
+        assert!(app.cut_tail(0, &cut), "{}", app.status);
+        assert!(!app.status_is_error, "{}", app.status);
+        assert!(app.status.contains("Exported and deleted"), "{}", app.status);
+        assert!(app.last_backup.is_none());
+        assert!(crate::db::list_backups(&f.path).unwrap().is_empty());
+        assert!(app.import_from_path(&export), "{}", app.status);
+        assert!(!app.status_is_error, "{}", app.status);
+        assert!(app.status.contains("Imported"), "{}", app.status);
+        assert!(app.last_backup.is_none());
+        assert!(crate::db::list_backups(&f.path).unwrap().is_empty());
+        assert_eq!(app.sessions.len(), 2);
+    }
+
+    #[test]
     fn busy_session_blocks_save_delete_cut_rename_and_message_delete() {
         let f = fixture();
         f.conn

@@ -3177,6 +3177,37 @@ mod tests {
     }
 
     #[test]
+    fn agent_apply_scrubs_old_overflow_text_from_database_file() {
+        let f = seeded_db();
+        let marker = "AGENT_OLD_SECRET_MARKER_5d1b";
+        let long = format!("{marker}{}", "fedcba9876543210".repeat(700));
+        let raw = format!(r#"{{"type":"text","text":"{long}"}}"#);
+        f.conn
+            .execute(
+                "UPDATE session_part SET data=?1 WHERE message_id='a1' AND ordinal=0",
+                params![raw],
+            )
+            .unwrap();
+        let mut change = sample_changes("yeni", "x").remove(1);
+        change.old_text = long;
+        let outcome = apply_changes(11, &f.path, vec![change]);
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { ref updated } if updated.len() == 1),
+            "outcome: {outcome:?}"
+        );
+        assert_eq!(
+            crate::db::load_messages(&f.conn, "s1").unwrap()[1].parts[0].text,
+            "x"
+        );
+        let bytes = std::fs::read(&f.path).unwrap();
+        let needle = marker.as_bytes();
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "old agent text remained in database file"
+        );
+    }
+
+    #[test]
     fn provider_failure_is_reported_as_a_friendly_error() {
         let exhausted = json!({"data":[
             {"type":"idle","outcome":"failed","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider."}},
